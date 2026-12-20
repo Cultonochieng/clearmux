@@ -1,0 +1,9 @@
+target/
+node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+.env
+.env.*
+.stellar/
+.DS_Store

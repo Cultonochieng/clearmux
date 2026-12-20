@@ -1,0 +1,92 @@
+{
+  "network": "testnet",
+  "rpcUrl": "https://soroban-testnet.stellar.org",
+  "explorerBase": "https://stellar.expert/explorer/testnet",
+  "protocolVersion": 30,
+  "deployedAt": "2026-12-20T12:50:12.928Z",
+  "tokenContractId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+  "tokenSymbol": "XLM",
+  "omnibusContractId": "CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ",
+  "omnibusWasmSha256": "8c3386d3b9cd74756a2fb4a50bc543f71a200adaccd5bc3519dbcc9b4ec86154",
+  "treasuryContractId": "CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU",
+  "treasuryWasmSha256": "59e5eba6fda9ef50775bc635eb37481bacd11d91f56ef8b77f7479e658973afa",
+  "payoutRecipient": "GAHKWCQEDYHXKXRVLNU3ILOBM6QMTIUDIPF2UMWP3UGV3V4SSTYU456A",
+  "operatorAddress": "GCWSWIVFHYGGUKGKPUS62BSXBYIDY4IYW4QDX6SDN2SBWBHSM6U6JV7V",
+  "sampleWAddresses": {
+    "validKeMpesa": "WB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WADFAEAAAAAAM77QI",
+    "validEurSepa": "WB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WAGKAIAAAAAAQ33GQ",
+    "tamperedCrc8": "WB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WADFAEAAAAIAM7HTG"
+  },
+  "demoSeeds": {
+    "p256SeedHex": "7c3a91e4f05b2d864193c7a2e851b04d6f29a8c3e17450b2d96c83f10a4e72b5",
+    "pqSeedHex": "3e8f14c9a275b06d41e29873cf5a01b486d2e790c351a48f26b90d73e15c8a42"
+  },
+  "pqThresholdStroops": "10000000000",
+  "dailyCapStroops": "50000000000",
+  "pqRejectionObserved": "HostError: Error(Auth, InvalidAction)",
+  "transactions": [
+    {
+      "id": "tx1_register_corridors",
+      "label": "Register Sub-Account #101 (KES_MPESA)",
+      "contract": "omnibus-vault",
+      "txHash": "a27cc84eaa0e1b7697356cbfe5f23464c167fc8bef7513e3aa876957dd200a97",
+      "ledger": 6349387,
+      "summary": "Authorized on-chain via WebAuthn P-256 + 3,309-byte FIPS-204 ML-DSA-65.",
+      "curve": "WebAuthn P-256 + ML-DSA-65"
+    },
+    {
+      "id": "tx2_valid_w_settlement",
+      "label": "CAP-0084 W-Address Settlement (4,000 XLM)",
+      "contract": "omnibus-vault",
+      "txHash": "e3105be271eb569e1efe183a368604ca4819e2bd6f1a75665fe378d213a2d85b",
+      "ledger": 6349410,
+      "summary": "Cleared 4,000.00 XLM into Sub-Account #101 via CRC8-verified W-address.",
+      "curve": "CAP-0084 W-Address"
+    },
+    {
+      "id": "tx3_crc8_quarantine",
+      "label": "Mistyped W-Address Quarantine (125 XLM)",
+      "contract": "omnibus-vault",
+      "txHash": "d0c4b5b5b768d62c84ad8bbf38d8c5c22f3fe6e672b902f59392b8fed44990d8",
+      "ledger": 6349418,
+      "summary": "Caught 1-bit routing typo via CRC8 and isolated 125.00 XLM into Ticket #1.",
+      "curve": "Self-Service Quarantine"
+    },
+    {
+      "id": "tx4_atomic_reclaim",
+      "label": "Self-Service Quarantine Refund (Ticket #1)",
+      "contract": "omnibus-vault",
+      "txHash": "f2c43f9b6e898dc96da4b3fc808f71462efb73317d39a537adf0687794a0be89",
+      "ledger": 6349424,
+      "summary": "Original depositor reclaimed 125.00 XLM atomically with zero operator action.",
+      "curve": "Self-Service Quarantine"
+    },
+    {
+      "id": "tx5_passkey_sweep",
+      "label": "Routine Corridor Sweep (200 XLM)",
+      "contract": "pq-treasury",
+      "txHash": "af5350bd93861fede4aaabbc04976717d16afb9e74d0e694de9cf8a7d341b44b",
+      "ledger": 6349438,
+      "summary": "Authorized below 1,000 XLM policy threshold via secp256r1_verify alone.",
+      "curve": "WebAuthn P-256"
+    },
+    {
+      "id": "tx6_dual_curve_pq_sweep",
+      "label": "High-Value Institutional Sweep (1,250 XLM)",
+      "contract": "pq-treasury",
+      "txHash": "7f11da79cd90f606345b9d9792522ed79a7325ba29b1f6c50171f11d71fd6641",
+      "ledger": 6349470,
+      "summary": "Enforced WebAuthn P-256 + 3,309-byte FIPS-204 ML-DSA-65 via ml_dsa_65_verify.",
+      "curve": "WebAuthn P-256 + ML-DSA-65"
+    },
+    {
+      "id": "tx7_ttl_watermark_bump",
+      "label": "State-Archival TTL Watermark Bump",
+      "contract": "omnibus-vault",
+      "txHash": "f1b05e3cc8db9efc4df383f6f6bae64d33d0bc2276f87c8fd1c4e3583e58c299",
+      "ledger": 6349471,
+      "summary": "Extended Instance and Persistent Sub-Account #101 entries ahead of archival.",
+      "curve": "CAP-0084 W-Address"
+    }
+  ]
+}

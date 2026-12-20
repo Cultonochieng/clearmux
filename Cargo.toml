@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mux-id",
+    "contracts/omnibus-vault",
+    "contracts/pq-treasury",
+    "crates/clearmux-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Culton Ochieng Okoth <piersonochieng@gmail.com>"]
+
+[workspace.dependencies]
+soroban-sdk = "30.0.0"
+clearmux-mux-id = { path = "crates/mux-id" }
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
