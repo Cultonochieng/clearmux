@@ -6,17 +6,21 @@ Omnibus `CAP-0084` W-address settlement vault, self-service misrouted deposit qu
 - Omnibus vault (`clearmux_omnibus`): [`CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ`](https://stellar.expert/explorer/testnet/contract/CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ)
 - Dual-curve treasury (`clearmux_treasury`): [`CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU`](https://stellar.expert/explorer/testnet/contract/CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU)
 
+## Who ClearMux is built for
+
+SEP-24 and SEP-31 payment anchors, exchanges, cross-border remittance desks (such as `KES_MPESA`, `EUR_SEPA`, `USD_FEDWIRE`, and `NGN_NIP`), and tokenized RWA custodians on Stellar pool thousands of customer deposits into one shared omnibus vault instead of deploying one contract per user. Moving that pattern onto Soroban breaks when a customer mistypes a routing tag or pays an expired quote, stranding funds in an unattributed contract balance until support investigates, while per-user smart contracts accumulate unbounded State Archival rent. ClearMux solves both sides of the institutional settlement loop in one Protocol 30 system: inbound `CAP-0084` `W...` deposit routing with self-service quarantine refunds (`clearmux_omnibus`) governed by an outbound `CAP-0087` `ML-DSA-65` + WebAuthn `secp256r1` smart treasury (`clearmux_treasury`).
+
 ## Why ClearMux exists
 
-Exchanges, SEP-24/SEP-31 anchors, and RWA custodians on Stellar have relied on classic `G...` omnibus accounts with `MEMO_ID` or `M...` muxed addresses to attribute millions of customer deposits into one treasury account. Moving that model to Soroban smart contracts (`C...`) created three operational failures:
+Classic Stellar anchors and exchanges relied on a single `G...` omnibus account paired with `MEMO_ID` or `M...` muxed addresses to attribute millions of customer deposits. Replicating that workflow on Soroban (`C...` contracts) exposed three concrete failure modes:
 
-1. Deploying one smart contract per customer multiplies persistent ledger footprints under Soroban State Archival, causing payout batches to abort when an archived entry is hit without pre-simulated `RestoreFootprintOp` handling.
-2. SEP-41 token contracts (including the Stellar Asset Contract) intentionally omit ERC-777 receiver callbacks. Protocol 30's `CAP-0084` (`W...` muxed contract addresses) passes a 64-bit routing ID into transfer events, yet leaves vaults with no built-in way to validate mistyped routing IDs, quarantine orphaned transfers, or reconcile unsolicited direct SAC pushes.
-3. Server-side hot Ed25519 keys on treasury boxes remain single points of compromise, while institutional custodians want hardware biometric sign-off (`secp256r1`) paired with post-quantum authorization (`CAP-0087` `ML-DSA-65`) above policy thresholds.
+1. Deploying one smart contract per customer multiplies persistent ledger entries under Soroban State Archival. Payout batches abort whenever an archived entry is touched without pre-simulated `RestoreFootprintOp` handling.
+2. SEP-41 token contracts (including the Stellar Asset Contract) intentionally omit ERC-777 receiver callbacks. Protocol 30's `CAP-0084` (`W...` muxed contract addresses) propagates a 64-bit routing ID into transfer events, yet leaves vaults with no built-in way to reject mistyped routing IDs, isolate orphaned transfers, or reconcile unsolicited direct SAC pushes.
+3. Server-side hot Ed25519 keys on treasury boxes remain single points of compromise. Institutional custodians need hardware biometric sign-off (`secp256r1`) for routine corridor payouts paired with post-quantum authorization (`CAP-0087` `ML-DSA-65`) above policy thresholds.
 
 ## Architecture
 
-ClearMux splits those responsibilities across three pure `#![no_std]` Rust crates (`soroban-sdk 30.1.0`, `wasm32v1-none`) plus a Rust pre-flight CLI and React/TypeScript operator console.
+ClearMux splits those responsibilities across three `#![no_std]` Rust crates (`soroban-sdk 30.0.0`, `wasm32v1-none`) plus a Rust pre-flight CLI and React/TypeScript operator console.
 
 ### 1. CRC8-guarded CAP-0084 routing codec (`crates/mux-id`)
 
@@ -31,21 +35,29 @@ Every 64-bit routing ID embedded inside a 69-character `W...` StrKey (SEP-23 ver
 
 `clearmux_omnibus` (19,024 bytes optimized Wasm) enforces the balance-sheet equation `SAC.balance(vault) == total_sub_ledgers + total_quarantined` across two deposit paths:
 
-- Atomic `settle_muxed`: validates non-zero amount, contract destination match, and a `Temporary` storage replay nonce `(payer, client_nonce)`, pulls funds through the SEP-41 token client using the caller's `MuxedAddress` so canonical CAP-0084 `to_muxed_id` transfer events emit on-chain, and checks the packed routing ID. Valid deposits credit `SubBalance(sub_account_id, token)` and bump `Persistent` TTL watermarks. Bare `C...` deposits, CRC8 mismatches, corridor mismatches, inactive sub-accounts, or expired windows never vanish into limbo: they mint a `QuarantineTicket` that the original depositor can refund via `reclaim_quarantined` or fix in place via `reattribute_quarantined` with zero support tickets.
-- Direct push reconciliation (`reconcile_direct_push`): if a legacy wallet calls `SAC.transfer` directly against the vault bypassing `settle_muxed`, `get_accounting_snapshot` flags the exact `unattributed_delta = sac_balance - (sub_ledgers + quarantined)`, and the operator books that surplus through the same clearance and quarantine rules.
+- Atomic `settle_muxed`: validates non-zero amount, contract destination match, and a `Temporary` storage replay nonce `(payer, client_nonce)`. It pulls funds through the SEP-41 token client using the caller's `MuxedAddress` so canonical `CAP-0084` `to_muxed_id` transfer events emit on-chain, then checks the packed routing ID. Valid deposits credit `SubBalance(sub_account_id, token)` and bump `Persistent` TTL watermarks. Bare `C...` deposits, CRC8 mismatches, corridor mismatches, inactive sub-accounts, or expired windows never vanish into limbo: the contract mints a numbered `QuarantineTicket` that the original depositor can refund via `reclaim_quarantined` (even when the vault is paused) or correct in place via `reattribute_quarantined` with zero support tickets.
+- Direct push reconciliation (`reconcile_direct_push`): if a legacy wallet calls `SAC.transfer` directly against the vault outside `settle_muxed`, `get_accounting_snapshot` flags the exact `unattributed_delta = sac_balance - (sub_ledgers + quarantined)`. The operator then books that surplus through the same clearance and quarantine rules.
 
 ### 3. WebAuthn P-256 + CAP-0087 ML-DSA-65 smart treasury (`contracts/pq-treasury`)
 
 `clearmux_treasury` (12,475 bytes optimized Wasm) implements Soroban's `CustomAccountInterface` (`__check_auth`) and acts as `clearmux_omnibus`'s sole `treasury` authority:
 
-- Every invocation verifies a FIDO2/WebAuthn `secp256r1` assertion (`authenticatorData` User Present flag, exact base64url `signature_payload` challenge match inside `clientDataJSON`, and Stellar Core's `env.crypto().secp256r1_verify`).
-- Context inspection parses `auth_contexts` directly: `sweep_sub_account` checks the recipient against a `Persistent` allowlist (`TreasuryError #7`) and enforces a `Temporary` daily velocity counter (`TreasuryError #9`).
-- Any sweep at or above `pq_threshold` (`1,000.00 XLM`), any cumulative daily spend crossing `pq_threshold` (preventing split-transaction smurfing), or any admin call (`register_sub_account`, `allow_recipient`, `update_policy`) requires a 3,309-byte NIST FIPS-204 `ML-DSA-65` co-signature verified by Stellar Core's Protocol 30 host function `env.crypto().ml_dsa_65_verify` using domain-separation context `CLEARMUX-PQ-V1` (rejecting omissions with `TreasuryError #10`).
-- Storing the 1,952-byte `ML-DSA-65` public key once in `Instance` storage at deploy time instead of repeating it in every authorization credential reduces per-transaction XDR payload size by 37%.
+- Every invocation verifies a FIDO2/WebAuthn `secp256r1` assertion (`authenticatorData` minimum 37-byte length and User Present bit, exact base64url `signature_payload` challenge match inside `clientDataJSON`, and Stellar Core's `env.crypto().secp256r1_verify`).
+- Context inspection parses `auth_contexts` directly: `sweep_sub_account` checks the recipient against a `Persistent` allowlist (`TreasuryError #7`) and enforces a `Temporary` UTC-day velocity counter (`TreasuryError #9`).
+- Any single sweep at or above `pq_threshold` (`1,000.00 XLM`), any cumulative same-day spend crossing `pq_threshold` (blocking split-transaction smurfing), or any admin call (`register_sub_account`, `allow_recipient`, `update_policy`) requires a 3,309-byte NIST FIPS-204 `ML-DSA-65` co-signature verified by Stellar Core's Protocol 30 host function `env.crypto().ml_dsa_65_verify` under domain-separation context `CLEARMUX-PQ-V1` (rejecting omissions with `TreasuryError #10`).
+- Storing the 1,952-byte `ML-DSA-65` public key once in `Instance` storage at deployment instead of repeating it in every authorization credential reduces per-transaction XDR payload size by 37%.
 
 ### 4. State-Archival TTL tiering and pre-flight CLI (`crates/clearmux-cli`)
 
-Replay nonces and daily velocity counters live strictly in `Temporary` storage so expired windows evaporate without rent accumulation. Active sub-account records, balances, and quarantine tickets live in `Persistent` storage and extend their TTL automatically on every write, backed by `bump_vault_ttl` and `clearmux-cli preflight-ttl`.
+Replay nonces and daily velocity counters live strictly in `Temporary` storage so expired windows drop off ledger without rent accumulation. Active sub-account records, balances, and quarantine tickets live in `Persistent` storage and extend their TTL automatically on every write, backed by `bump_vault_ttl` and `clearmux-cli preflight-ttl`.
+
+## Browser cryptography and signing disclosure
+
+Every signature and policy check in the live operator console (`https://cultonochieng.github.io/clearmux/`) executes real cryptography against Stellar Protocol 30 Testnet RPC (`https://soroban-testnet.stellar.org`). Nothing in the verdict path is mocked or hard-coded.
+
+On the Dual-Curve Treasury tab, clicking any sweep preset constructs a real `sweep_sub_account` transaction, runs a recording `simulateTransaction` call to fetch the exact 32-byte Soroban `signature_payload` challenge, signs a real WebAuthn `authenticatorData || SHA-256(clientDataJSON)` digest client-side with `@noble/curves/p256` (low-S compact `secp256r1`), and (when post-quantum co-signing is selected) computes a real 3,309-byte NIST FIPS-204 `ML-DSA-65` signature client-side with `@noble/post-quantum` under context `CLEARMUX-PQ-V1`. The console then submits the signed `SorobanAuthorizationEntry` in enforcing `simulateTransaction` mode so Stellar Testnet Core executes `__check_auth`, `secp256r1_verify`, and `ml_dsa_65_verify` on-chain and returns the real host outcome.
+
+To let any reviewer test the already-deployed `clearmux_treasury` contract (`CB5VCUE...`) directly in the browser without first deploying a fresh contract bound to their own YubiKey or TouchID device, the console derives the deterministic Testnet demo P-256 and ML-DSA-65 keypairs registered in that Testnet contract's `Instance` storage (matching `scripts/prove_testnet.mjs`). On the Omnibus tab, the interactive Testnet runner generates a fresh ephemeral Stellar `Keypair`, funds it through Testnet Friendbot, and submits real state-changing `settle_muxed` and `reclaim_quarantined` transactions on-chain.
 
 ## Verified Protocol 30 Testnet deployment
 
@@ -77,14 +89,26 @@ Full deployment metadata is stored in [deployments/testnet.proof.json](deploymen
 
 ## Build, test, and verify locally
 
-Prerequisites: Rust `1.93+` with `wasm32v1-none` target, `stellar-cli` `30.0+`, and Node `20+`.
+The repository includes [rust-toolchain.toml](rust-toolchain.toml), which automatically selects stable Rust (`1.94+`) and the `wasm32v1-none` target under `rustup`. Node `20+` is required for the console and proof replay script, and `stellar-cli 30.1+` is only needed if you rebuild Wasm artifacts locally.
+
+If your machine does not have the Wasm target or Protocol 30 CLI installed yet:
 
 ```bash
-# 1. Run all 9 Rust unit and cross-contract tests (including live P-256 + ML-DSA-65 __check_auth)
+rustup target add wasm32v1-none
+cargo install --locked stellar-cli --version 30.1.0
+```
+
+Run the full 34-test suite (30 Rust unit, cross-contract, and adversarial security tests plus 4 Vitest codec and UI tests) and inspect live Testnet state:
+
+```bash
+# 1. Run all 30 Rust tests (mux-id codec, omnibus quarantine & pause invariants,
+#    split-tx smurfing, WebAuthn UP/challenge checks, and live P-256 + ML-DSA-65 __check_auth)
 cargo test --workspace
 
-# 2. Build optimized Protocol 30 Wasm contracts
+# 2. Build optimized Protocol 30 Wasm contracts and verify deterministic SHA-256 digests
 stellar contract build
+sha256sum target/wasm32v1-none/release/clearmux_omnibus.wasm \
+          target/wasm32v1-none/release/clearmux_treasury.wasm
 
 # 3. Decode a live CAP-0084 W-address and query Testnet TTL headroom
 cargo run -p clearmux-cli -- decode-w WB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WADFAEAAAAAAM77QI
@@ -92,11 +116,10 @@ cargo run -p clearmux-cli -- preflight-ttl \
   --omnibus CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ \
   --treasury CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU
 
-# 4. Test and run the operator console locally
-cd web
-npm install
-npm test
-npm run dev
+# 4. Run the 4 Vitest frontend tests and start the operator console locally
+npm --prefix web ci
+npm --prefix web test
+npm --prefix web run dev
 ```
 
 To deploy a fresh independent copy of both contracts and replay all 7 proof transactions on Stellar Testnet:

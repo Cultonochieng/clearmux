@@ -694,7 +694,8 @@ fn book_deposit(
 mod test {
     use super::*;
     use clearmux_mux_id::{CORRIDOR_EUR_SEPA, CORRIDOR_KES_MPESA};
-    use soroban_sdk::testutils::{Address as _, Ledger, MuxedAddress as _};
+    use soroban_sdk::testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke, MuxedAddress as _};
+    use soroban_sdk::IntoVal;
 
     fn setup() -> (
         Env,
@@ -868,5 +869,259 @@ mod test {
         assert!(after.invariant_ok);
         assert_eq!(after.unattributed_delta, 0);
         assert_eq!(after.sub_ledgers, 330_0000000);
+    }
+
+    #[test]
+    fn unregistered_and_deactivated_sub_accounts_quarantine_safely() {
+        let (_env, client, vault_id, _treasury, payer, _payout, _admin, token_client) = setup();
+
+        let unknown_id = MuxRouteId::pack(999, CORRIDOR_KES_MPESA, 0).unwrap();
+        let q1 = client.settle_muxed(
+            &payer,
+            &token_client.address,
+            &MuxedAddress::new(vault_id.clone(), unknown_id),
+            &40_0000000,
+            &30,
+        );
+        assert_eq!(
+            q1,
+            SettlementOutcome::Quarantined(1, QuarantineReason::InactiveSubAccount)
+        );
+
+        client.set_sub_account_active(&101, &false);
+        let id_101 = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let dest_101 = MuxedAddress::new(vault_id.clone(), id_101);
+        let q2 = client.settle_muxed(&payer, &token_client.address, &dest_101, &55_0000000, &31);
+        assert_eq!(
+            q2,
+            SettlementOutcome::Quarantined(2, QuarantineReason::InactiveSubAccount)
+        );
+
+        client.set_sub_account_active(&101, &true);
+        let cleared = client.settle_muxed(&payer, &token_client.address, &dest_101, &100_0000000, &32);
+        assert_eq!(
+            cleared,
+            SettlementOutcome::Cleared(101, CORRIDOR_KES_MPESA as u32, 100_0000000)
+        );
+
+        let snap = client.get_accounting_snapshot(&token_client.address);
+        assert!(snap.invariant_ok);
+        assert_eq!(snap.sub_ledgers, 100_0000000);
+        assert_eq!(snap.quarantined, 95_0000000);
+    }
+
+    #[test]
+    fn unauthorized_reclaim_and_double_reclaim_are_rejected() {
+        let (env, client, vault_id, _treasury, payer, _payout, _admin, token_client) = setup();
+        let valid_id = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let bad_dest = MuxedAddress::new(vault_id.clone(), valid_id ^ 0x0001_0000);
+
+        let q = client.settle_muxed(&payer, &token_client.address, &bad_dest, &125_0000000, &40);
+        assert_eq!(
+            q,
+            SettlementOutcome::Quarantined(1, QuarantineReason::InvalidChecksum)
+        );
+
+        // Unauthenticated reclaim must fail.
+        env.mock_auths(&[]);
+        assert!(client.try_reclaim_quarantined(&1).is_err());
+
+        // Reclaim authorized only by a different address must fail.
+        let attacker = Address::generate(&env);
+        env.mock_auths(&[MockAuth {
+            address: &attacker,
+            invoke: &MockAuthInvoke {
+                contract: &vault_id,
+                fn_name: "reclaim_quarantined",
+                args: (1u64,).into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client.try_reclaim_quarantined(&1).is_err());
+
+        // Rightful depositor reclaims once, then repeat reclaim and missing ticket fail.
+        env.mock_all_auths();
+        assert_eq!(client.reclaim_quarantined(&1), 125_0000000);
+        assert_eq!(
+            client.try_reclaim_quarantined(&1),
+            Err(Ok(VaultError::TicketAlreadyResolved))
+        );
+        assert_eq!(
+            client.try_reclaim_quarantined(&999),
+            Err(Ok(VaultError::TicketNotFound))
+        );
+    }
+
+    #[test]
+    fn reattribute_quarantined_rejects_corrupted_or_expired_correction_route() {
+        let (_env, client, vault_id, _treasury, payer, _payout, _admin, token_client) = setup();
+        let bare_dest = MuxedAddress::from(vault_id.clone());
+        let q = client.settle_muxed(&payer, &token_client.address, &bare_dest, &65_0000000, &50);
+        assert_eq!(
+            q,
+            SettlementOutcome::Quarantined(1, QuarantineReason::MissingMuxedId)
+        );
+
+        let valid_id = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let bad_crc_id = valid_id ^ 0x0000_0004;
+        assert_eq!(
+            client.try_reattribute_quarantined(&1, &bad_crc_id),
+            Err(Ok(VaultError::InvalidCorrectionRoute))
+        );
+
+        let expired_id = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 1_700_000_000).unwrap();
+        assert_eq!(
+            client.try_reattribute_quarantined(&1, &expired_id),
+            Err(Ok(VaultError::InvalidCorrectionRoute))
+        );
+
+        let wrong_corr_id = MuxRouteId::pack(101, CORRIDOR_EUR_SEPA, 0).unwrap();
+        assert_eq!(
+            client.try_reattribute_quarantined(&1, &wrong_corr_id),
+            Err(Ok(VaultError::InvalidCorrectionRoute))
+        );
+
+        let ticket = client.get_ticket(&1).unwrap();
+        assert!(!ticket.resolved);
+        assert_eq!(client.get_sub_balance(&101, &token_client.address), 0);
+    }
+
+    #[test]
+    fn pause_guard_blocks_inflows_and_sweeps_while_allowing_depositor_refund() {
+        let (_env, client, vault_id, _treasury, payer, payout, _admin, token_client) = setup();
+        let valid_id = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let valid_dest = MuxedAddress::new(vault_id.clone(), valid_id);
+        let bad_dest = MuxedAddress::new(vault_id.clone(), valid_id ^ 0x0001_0000);
+
+        client.settle_muxed(&payer, &token_client.address, &valid_dest, &300_0000000, &60);
+        client.settle_muxed(&payer, &token_client.address, &bad_dest, &80_0000000, &61);
+
+        client.set_paused(&true);
+
+        assert_eq!(
+            client.try_settle_muxed(&payer, &token_client.address, &valid_dest, &10_0000000, &62),
+            Err(Ok(VaultError::VaultPaused))
+        );
+        assert_eq!(
+            client.try_sweep_sub_account(&101, &token_client.address, &payout, &50_0000000),
+            Err(Ok(VaultError::VaultPaused))
+        );
+        assert_eq!(
+            client.try_reattribute_quarantined(&1, &valid_id),
+            Err(Ok(VaultError::VaultPaused))
+        );
+
+        // Emergency non-custodial exit: depositor reclaim must still work while paused.
+        let payer_before = token_client.balance(&payer);
+        assert_eq!(client.reclaim_quarantined(&1), 80_0000000);
+        assert_eq!(token_client.balance(&payer), payer_before + 80_0000000);
+
+        client.set_paused(&false);
+        assert_eq!(
+            client.sweep_sub_account(&101, &token_client.address, &payout, &100_0000000),
+            200_0000000
+        );
+        assert_eq!(token_client.balance(&payout), 100_0000000);
+    }
+
+    #[test]
+    fn settle_muxed_rejects_zero_negative_amount_and_wrong_destination_contract() {
+        let (env, client, vault_id, _treasury, payer, _payout, _admin, token_client) = setup();
+        let valid_id = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let valid_dest = MuxedAddress::new(vault_id.clone(), valid_id);
+
+        assert_eq!(
+            client.try_settle_muxed(&payer, &token_client.address, &valid_dest, &0, &70),
+            Err(Ok(VaultError::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_settle_muxed(&payer, &token_client.address, &valid_dest, &-10, &71),
+            Err(Ok(VaultError::InvalidAmount))
+        );
+
+        let wrong_contract = Address::generate(&env);
+        let wrong_dest = MuxedAddress::new(wrong_contract, valid_id);
+        assert_eq!(
+            client.try_settle_muxed(&payer, &token_client.address, &wrong_dest, &50_0000000, &72),
+            Err(Ok(VaultError::WrongDestinationContract))
+        );
+    }
+
+    #[test]
+    fn sweep_rejects_insufficient_balance_and_invalid_amount() {
+        let (_env, client, vault_id, _treasury, payer, payout, _admin, token_client) = setup();
+        let valid_id = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let dest = MuxedAddress::new(vault_id, valid_id);
+        client.settle_muxed(&payer, &token_client.address, &dest, &200_0000000, &80);
+
+        assert_eq!(
+            client.try_sweep_sub_account(&101, &token_client.address, &payout, &0),
+            Err(Ok(VaultError::InvalidAmount))
+        );
+        assert_eq!(
+            client.try_sweep_sub_account(&101, &token_client.address, &payout, &201_0000000),
+            Err(Ok(VaultError::InsufficientSubBalance))
+        );
+        assert_eq!(client.get_sub_balance(&101, &token_client.address), 200_0000000);
+        assert!(client.get_accounting_snapshot(&token_client.address).invariant_ok);
+    }
+
+    #[test]
+    fn direct_push_without_surplus_fails_and_unrouted_surplus_quarantines() {
+        let (_env, client, vault_id, _treasury, payer, _payout, _admin, token_client) = setup();
+
+        assert_eq!(
+            client.try_reconcile_direct_push(&token_client.address, &payer, &None),
+            Err(Ok(VaultError::NoUnaccountedSurplus))
+        );
+
+        let bare = MuxedAddress::from(vault_id);
+        token_client.transfer(&payer, &bare, &90_0000000);
+        assert!(!client.get_accounting_snapshot(&token_client.address).invariant_ok);
+
+        let outcome = client.reconcile_direct_push(&token_client.address, &payer, &None);
+        assert_eq!(
+            outcome,
+            SettlementOutcome::Quarantined(1, QuarantineReason::MissingMuxedId)
+        );
+        let snap = client.get_accounting_snapshot(&token_client.address);
+        assert!(snap.invariant_ok);
+        assert_eq!(snap.quarantined, 90_0000000);
+
+        assert_eq!(client.reclaim_quarantined(&1), 90_0000000);
+        assert_eq!(client.get_accounting_snapshot(&token_client.address).quarantined, 0);
+    }
+
+    #[test]
+    fn register_sub_account_bounds_and_bump_vault_ttl_succeed() {
+        let (env, client, _vault_id, treasury, _payer, payout, _admin, token_client) = setup();
+        let sym = Symbol::new(&env, "TEST_CORR");
+
+        assert_eq!(
+            client.try_register_sub_account(&0, &payout, &(CORRIDOR_KES_MPESA as u32), &sym),
+            Err(Ok(VaultError::InvalidSubAccountId))
+        );
+        assert_eq!(
+            client.try_register_sub_account(&70_000, &payout, &(CORRIDOR_KES_MPESA as u32), &sym),
+            Err(Ok(VaultError::InvalidSubAccountId))
+        );
+        assert_eq!(
+            client.try_register_sub_account(&102, &payout, &0, &sym),
+            Err(Ok(VaultError::InvalidCorridor))
+        );
+        assert_eq!(
+            client.try_register_sub_account(&102, &payout, &300, &sym),
+            Err(Ok(VaultError::InvalidCorridor))
+        );
+
+        client.bump_vault_ttl(&101, &token_client.address);
+        let cfg = client.get_config();
+        assert_eq!(cfg.treasury, treasury);
+        assert!(!cfg.paused);
+
+        let rec = client.get_sub_account(&101).unwrap();
+        assert_eq!(rec.sub_account_id, 101);
+        assert_eq!(rec.corridor, CORRIDOR_KES_MPESA as u32);
+        assert!(rec.active);
     }
 }

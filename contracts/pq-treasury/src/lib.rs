@@ -653,4 +653,362 @@ mod test {
         assert_eq!(token_client.balance(&payout_dest), 1_250_0000000);
         let _ = InvokerContractAuthEntry::Contract;
     }
+
+    fn setup_treasury(
+        pq_threshold: i128,
+        daily_cap: i128,
+    ) -> (
+        Env,
+        Address,
+        ClearMuxTreasuryClient<'static>,
+        SignerKeys,
+        Address,
+        Address,
+        Address,
+    ) {
+        let env = Env::default();
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_797_800_000;
+            li.sequence_number = 200_000;
+        });
+        let keys = gen_keys();
+        let treasury_id = env.register(
+            ClearMuxTreasury,
+            (
+                BytesN::from_array(&env, &keys.p256_pk),
+                Bytes::from_slice(&env, &keys.pq_pk),
+                pq_threshold,
+                daily_cap,
+            ),
+        );
+        let treasury_client = ClearMuxTreasuryClient::new(&env, &treasury_id);
+        let recipient = Address::generate(&env);
+        let dummy_token = Address::generate(&env);
+        let dummy_vault = Address::generate(&env);
+
+        env.mock_all_auths();
+        treasury_client.allow_recipient(&recipient, &true);
+
+        (
+            env,
+            treasury_id,
+            treasury_client,
+            keys,
+            recipient,
+            dummy_token,
+            dummy_vault,
+        )
+    }
+
+    fn sweep_ctx(
+        env: &Env,
+        vault: &Address,
+        token: &Address,
+        recipient: &Address,
+        amount: i128,
+    ) -> Vec<Context> {
+        let args: Vec<Val> = vec![
+            env,
+            101u32.into_val(env),
+            token.clone().into_val(env),
+            recipient.clone().into_val(env),
+            amount.into_val(env),
+        ];
+        vec![
+            env,
+            Context::Contract(ContractContext {
+                contract: vault.clone(),
+                fn_name: Symbol::new(env, "sweep_sub_account"),
+                args,
+            }),
+        ]
+    }
+
+    #[test]
+    fn split_transaction_smurfing_across_threshold_forces_ml_dsa_65() {
+        let (env, treasury_id, treasury_client, keys, recipient, dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+
+        let p1 = [0x42u8; 32];
+        let ctx1 = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 600_0000000);
+        let r1 = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &BytesN::from_array(&env, &p1),
+            sign_bundle(&env, &keys, &p1, false).into_val(&env),
+            &ctx1,
+        );
+        assert_eq!(r1, Ok(()));
+        assert_eq!(treasury_client.get_policy().daily_spent, 600_0000000);
+
+        // Second sub-threshold sweep crosses 1,000 XLM cumulative daily spend -> must block without ML-DSA-65.
+        let p2 = [0x43u8; 32];
+        let ctx2 = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 500_0000000);
+        let r2_blocked = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &BytesN::from_array(&env, &p2),
+            sign_bundle(&env, &keys, &p2, false).into_val(&env),
+            &ctx2,
+        );
+        assert_eq!(r2_blocked, Err(Ok(TreasuryError::PostQuantumCoSigRequired)));
+        assert_eq!(treasury_client.get_policy().daily_spent, 600_0000000);
+
+        // Attaching ML-DSA-65 clears the smurfing-guarded sweep and records cumulative daily spend.
+        let r2_ok = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &BytesN::from_array(&env, &p2),
+            sign_bundle(&env, &keys, &p2, true).into_val(&env),
+            &ctx2,
+        );
+        assert_eq!(r2_ok, Ok(()));
+        assert_eq!(treasury_client.get_policy().daily_spent, 1_100_0000000);
+    }
+
+    #[test]
+    fn daily_velocity_cap_resets_cleanly_on_next_utc_day() {
+        let (env, treasury_id, treasury_client, keys, recipient, dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+
+        let p1 = [0x51u8; 32];
+        let ctx_big = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 4_800_0000000);
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &BytesN::from_array(&env, &p1),
+                sign_bundle(&env, &keys, &p1, true).into_val(&env),
+                &ctx_big,
+            ),
+            Ok(())
+        );
+
+        let p2 = [0x52u8; 32];
+        let ctx_next = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 500_0000000);
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &BytesN::from_array(&env, &p2),
+                sign_bundle(&env, &keys, &p2, true).into_val(&env),
+                &ctx_next,
+            ),
+            Err(Ok(TreasuryError::DailyCapExceeded))
+        );
+
+        // Advance clock by 24 hours to the next UTC day bucket.
+        env.ledger().with_mut(|li| {
+            li.timestamp += 86_400;
+        });
+        assert_eq!(treasury_client.get_policy().daily_spent, 0);
+
+        let p3 = [0x53u8; 32];
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &BytesN::from_array(&env, &p3),
+                sign_bundle(&env, &keys, &p3, false).into_val(&env),
+                &ctx_next,
+            ),
+            Ok(())
+        );
+        assert_eq!(treasury_client.get_policy().daily_spent, 500_0000000);
+    }
+
+    #[test]
+    fn webauthn_missing_user_present_flag_and_short_auth_data_are_rejected() {
+        let (env, treasury_id, _client, keys, recipient, dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        let payload = [0x61u8; 32];
+        let payload_bytes = BytesN::from_array(&env, &payload);
+        let ctx = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 100_0000000);
+
+        let mut short_sig = sign_bundle(&env, &keys, &payload, false);
+        short_sig.authenticator_data = Bytes::from_slice(&env, &[0x05u8; 36]);
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &payload_bytes,
+                short_sig.into_val(&env),
+                &ctx,
+            ),
+            Err(Ok(TreasuryError::InvalidAuthenticatorData))
+        );
+
+        // Valid P-256 signature over 37-byte authenticatorData with UP bit (0x01) cleared.
+        let mut auth_no_up = [0u8; 37];
+        auth_no_up[32] = 0x04;
+        let b64_challenge = URL_SAFE_NO_PAD.encode(payload);
+        let client_json_str = std::format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://clearmux.stellar.local"}}"#,
+            b64_challenge
+        );
+        let client_json_bytes = client_json_str.as_bytes();
+        let client_hash = Sha256::digest(client_json_bytes);
+        let mut signed_buf = std::vec::Vec::with_capacity(69);
+        signed_buf.extend_from_slice(&auth_no_up);
+        signed_buf.extend_from_slice(&client_hash);
+        let digest = Sha256::digest(&signed_buf);
+        let sig: P256Sig = keys.p256_sk.sign_prehash(&digest).expect("sign");
+        let low_s = sig.normalize_s().unwrap_or(sig);
+        let raw_sig: [u8; 64] = low_s.to_bytes().into();
+
+        let no_up_bundle = DualAuthSignature {
+            authenticator_data: Bytes::from_slice(&env, &auth_no_up),
+            client_data_json: Bytes::from_slice(&env, client_json_bytes),
+            p256_sig: BytesN::from_array(&env, &raw_sig),
+            ml_dsa_65_sig: None,
+        };
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &payload_bytes,
+                no_up_bundle.into_val(&env),
+                &ctx,
+            ),
+            Err(Ok(TreasuryError::InvalidAuthenticatorData))
+        );
+    }
+
+    #[test]
+    fn webauthn_challenge_mismatch_is_rejected() {
+        let (env, treasury_id, _client, keys, recipient, dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        let signed_payload = [0x11u8; 32];
+        let actual_payload = [0x22u8; 32];
+        let ctx = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 150_0000000);
+
+        let sig_for_other = sign_bundle(&env, &keys, &signed_payload, false);
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &BytesN::from_array(&env, &actual_payload),
+                sig_for_other.into_val(&env),
+                &ctx,
+            ),
+            Err(Ok(TreasuryError::WebAuthnChallengeMismatch))
+        );
+    }
+
+    #[test]
+    fn rogue_passkey_p256_signature_traps_in_host_verifier() {
+        let (env, treasury_id, _client, _keys, recipient, dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        let rogue_keys = gen_keys();
+        let payload = [0x77u8; 32];
+        let ctx = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 100_0000000);
+
+        let rogue_sig = sign_bundle(&env, &rogue_keys, &payload, false);
+        let res = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &BytesN::from_array(&env, &payload),
+            rogue_sig.into_val(&env),
+            &ctx,
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn ml_dsa_65_wrong_domain_context_and_invalid_length_are_rejected() {
+        let (env, treasury_id, _client, keys, recipient, dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        let payload = [0x88u8; 32];
+        let payload_bytes = BytesN::from_array(&env, &payload);
+        let ctx = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 1_500_0000000);
+
+        // Valid ML-DSA-65 signature signed under the wrong domain-separation context string.
+        let mut wrong_ctx_bundle = sign_bundle(&env, &keys, &payload, false);
+        let wrong_ctx_pq = keys
+            .pq_sk
+            .try_sign(&payload, b"WRONG-DOMAIN-CTX")
+            .expect("ml-dsa-65 sign");
+        wrong_ctx_bundle.ml_dsa_65_sig = Some(Bytes::from_slice(&env, &wrong_ctx_pq));
+        let r_ctx = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &payload_bytes,
+            wrong_ctx_bundle.into_val(&env),
+            &ctx,
+        );
+        assert!(r_ctx.is_err());
+
+        // Truncated 3,308-byte PQ signature rejected before host verification.
+        let mut short_pq_bundle = sign_bundle(&env, &keys, &payload, false);
+        short_pq_bundle.ml_dsa_65_sig = Some(Bytes::from_slice(&env, &[0u8; 3308]));
+        let r_len = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &payload_bytes,
+            short_pq_bundle.into_val(&env),
+            &ctx,
+        );
+        assert_eq!(r_len, Err(Ok(TreasuryError::InvalidPqSignatureLength)));
+    }
+
+    #[test]
+    fn admin_and_non_sweep_contexts_always_require_ml_dsa_65() {
+        let (env, treasury_id, _client, keys, _recipient, _dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        let payload = [0x99u8; 32];
+        let payload_bytes = BytesN::from_array(&env, &payload);
+
+        let admin_ctx = vec![
+            &env,
+            Context::Contract(ContractContext {
+                contract: dummy_vault,
+                fn_name: Symbol::new(&env, "register_sub_account"),
+                args: vec![&env],
+            }),
+        ];
+
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &payload_bytes,
+                sign_bundle(&env, &keys, &payload, false).into_val(&env),
+                &admin_ctx,
+            ),
+            Err(Ok(TreasuryError::PostQuantumCoSigRequired))
+        );
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &payload_bytes,
+                sign_bundle(&env, &keys, &payload, true).into_val(&env),
+                &admin_ctx,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn update_policy_bounds_and_recipient_revocation_enforced() {
+        let (env, treasury_id, treasury_client, keys, recipient, dummy_token, dummy_vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+
+        assert_eq!(
+            treasury_client.try_update_policy(&0, &1_000_0000000),
+            Err(Ok(TreasuryError::InvalidPolicy))
+        );
+        assert_eq!(
+            treasury_client.try_update_policy(&2_000_0000000, &1_000_0000000),
+            Err(Ok(TreasuryError::InvalidPolicy))
+        );
+
+        treasury_client.update_policy(&2_000_0000000, &20_000_0000000);
+        let policy = treasury_client.get_policy();
+        assert_eq!(policy.pq_threshold, 2_000_0000000);
+        assert_eq!(policy.daily_cap, 20_000_0000000);
+        assert_eq!(treasury_client.get_ml_dsa_65_pubkey().len(), ML_DSA_65_PK_LEN);
+
+        // Revoking recipient immediately blocks sweeps even with valid dual-curve signatures.
+        treasury_client.allow_recipient(&recipient, &false);
+        assert!(!treasury_client.is_recipient_allowed(&recipient));
+
+        let payload = [0xAAu8; 32];
+        let ctx = sweep_ctx(&env, &dummy_vault, &dummy_token, &recipient, 100_0000000);
+        assert_eq!(
+            env.try_invoke_contract_check_auth::<TreasuryError>(
+                &treasury_id,
+                &BytesN::from_array(&env, &payload),
+                sign_bundle(&env, &keys, &payload, true).into_val(&env),
+                &ctx,
+            ),
+            Err(Ok(TreasuryError::RecipientNotAllowlisted))
+        );
+    }
 }

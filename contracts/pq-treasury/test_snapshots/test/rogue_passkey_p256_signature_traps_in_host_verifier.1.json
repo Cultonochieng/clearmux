@@ -1,0 +1,176 @@
+{
+  "generators": {
+    "address": 4,
+    "nonce": 0,
+    "mux_id": 0
+  },
+  "auth": [
+    [],
+    [
+      [
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+        {
+          "function": {
+            "contract_fn": {
+              "contract_address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+              "function_name": "allow_recipient",
+              "args": [
+                {
+                  "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                },
+                {
+                  "bool": true
+                }
+              ]
+            }
+          },
+          "sub_invocations": []
+        }
+      ]
+    ],
+    []
+  ],
+  "ledger": {
+    "protocol_version": 30,
+    "sequence_number": 200000,
+    "timestamp": 1797800000,
+    "network_id": "0000000000000000000000000000000000000000000000000000000000000000",
+    "base_reserve": 0,
+    "min_persistent_entry_ttl": 4096,
+    "min_temp_entry_ttl": 16,
+    "max_entry_ttl": 6312000,
+    "ledger_entries": [
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+              "key": {
+                "vec": [
+                  {
+                    "symbol": "AllowedRecipient"
+                  },
+                  {
+                    "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4"
+                  }
+                ]
+              },
+              "durability": "persistent",
+              "val": {
+                "bool": true
+              }
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 718400
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+              "key": "ledger_key_contract_instance",
+              "durability": "persistent",
+              "val": {
+                "contract_instance": {
+                  "executable": {
+                    "wasm": "a41146d7d116b29faf18d228425fa97194e16df1d4f3e5d4f51c58ca557fcc6d"
+                  },
+                  "storage": [
+                    {
+                      "key": {
+                        "vec": [
+                          {
+                            "symbol": "Config"
+                          }
+                        ]
+                      },
+                      "val": {
+                        "map": [
+                          {
+                            "key": {
+                              "symbol": "daily_cap"
+                            },
+                            "val": {
+                              "i128": "50000000000"
+                            }
+                          },
+                          {
+                            "key": {
+                              "symbol": "ml_dsa_65_pubkey"
+                            },
+                            "val": {
+                              "bytes": "406843574aea405cd5756ecd7653fc44de6f58202b94dffcdeb9601d319b421f6d5cb5ab8c175115d2974c3801feafdab8d0bddd02e3a595474edb791f202f1609ec9f1a94206cfb6378a55050ad0d46826115f2afe8b3df1e9e92d730625d5829b2639a945f6555b0dcce1da28ce92e831cdbb9273dcfe5ce46ee0a73a12773aa06894a3dc238abd7d4db6aaaaca6c53e6b89f5d09891c822338ee9d1b169a5593314979772d867fce24b7082bbe819120db79af1efa9ef3215507f59ede33825f05bcdb154721d09e7aaef7ffa82cdcebbe350e31fa4aaa796026678141a67cf48d29fed4ebf9a83ad87d47540dd49947b6bb1b32dbc07248a0dd1d2212b5785c50778397460e1c0cab9bf7fb3120517de905b7d8b99da575447b9d294d848232e32818e2e601c04b5f7a8dc08aa5f7cd473eb58b63b6ebcba8fc431ffbc5d226c628c0f0c1113e3fc6ac80eae1557dfd42e66e8c5b1f8ec94236f3f251457b5182aa2632f726a2255ac05996d06066a20d0b9954c5826c18f14411c46214b799b5bfcb19626cdd2bbc395c4887f9c51b27696455c90373cf2260f89eb45779a1baf55fc85eaefb2a647faeeed818e89dd7d42e4dc1561c11f2ec59d62a89cd3e73ba6537671e3b91018d39e8dc144cbdf7dbff1b8dac88d896145cd24900204255f279ed7ca34f139c7acad9e41126eb2d0abebc8531995ede328d827cfe8ed8ead51b763d09a7049916754601a0c507839caf1574ed967508d08e2325ce5d118d2c1b5c526e468a8c02f18462b95d409a26755de2e92b67957e6be6c568b5e062fcd8a5b351cd53a765ac76a71469a07fbbceef9756ba4776aba0029af5b2e912674949951ad167a60b484539eb57a6e59cbb77bd576c17a587e7f4b35ef8784b4fdba538dd56684e1213cc1eff39a0cb68514c8ccc986bbf8701acd8ea40a06e1d449becaec4563e89087b61265cbfb1eef147ca2ea8813d33f49adc89a9ec0d1aae5b55da2da61a2175e24c250add46e64ead418a4c6bca0b11a2e2af148b546c1e6b5298a12aa12a2d3f8461646c577e42d83d0e5291127b37ce19b6758e4b005561986b5e7d9ad30b0d4bddb6921b5215996cb690a9234534f173267e040e356888412f34c7f3ec6c6f4de467440f39161cdf36fe468105a2c65e7b12be9b134946e3dae4f40e3c324f7cc9a2ab692630ca76253c367464bee1887095699dc8fad61df1fc0dc388647f746d94657c0d059b62ed2480b0ed11935812897f3b93469491c5ba23c6cd2cdd1b3a323bfb981508be8029d2db6ce6648a7b33878c16aaa2bb7492e0e546696edd8d8ab5ce0b9def4160ca64f698397e002aa81d7c22922a7b880ad0c0a4dcfc6cc718211eb1146336df75c3f3987ddfe996138cb522c16eb95492ad4b42d72497a5fa301617f69d43b2c75e4954eaae9872a7fff20b328c82508f30d2c4eb9f3cb88b3200cb12b17f98b430f3d8a3c78c79b91e791bec8108e7a98ccbfafd6b0a7c07ffe11fcdc2bf924cfa03c96d8407628d65b660d3bad81c6c81a43f04c6f96d2d40afbd67c71a577dd3e9313ba3d6f08863a063036a6088977a45bcf6c09c8f8bb1df9441b28291443866a232a36dc310e1986d016bd2a8ced2de754afe5cc6f59f3fde2df8762e49ce0f699d97ac7419dd43e1868c147655576906019c4440521642043761852f44f353cb823a11e514a4439a9d47350b61819b8ef0e48215d2ee1062e5a7ea723eb8fc72d849029adda5f54ac6ac3e5e8197ea54ded001f1342c74b0e0db0109709ee5aceabada9047c71555543aefdd4cb5d8bfb0971cf972b61487f2b0dc7b338afcc80e12ca014040042fcaf5abea5d525671719305b8d6b2eb700044276b39605cd585d554eada24a64315dc49a57013508166d96d7463b0fc67bea624fe1f56d49693d17e877bfe1b791745221159422e8271e6ef65fa3f61afb172b70c03b8eb24f41dd351a83cac03c1c858fed739565ef1aee2204e68cdb29bc654c2ec96e37ced836838128cf1d33d9b199ee7fc945c38e4d7759bf0de27b77a9a4b895ef4fafce0e97be51a4ab6aad36e91eb97a26f24875846978cbc4414ec120797b5c6604d04a7470ce5baac0460e4de9684ed9cf29f5e0a1447b04fd6d81318ad0220f956cbf68d90a57ea1b230cedb70c5c49e8aec46f6ab78c7c32912176e40955cf58fe0c7c189769ed35d8da3eeb8e6504fb577a06bd94e61a5d5f452487c534efadc99c59ca0ff8785025c5fc7c73cd01bc39c0e997d296d997652db71e24214b63b1513396fb8ae3b14942589534d184f328d7b4d4f5ff03dd0c7ee443d23d6a31b35937364048e1ae2c20a0ae16c76f22107ce0ea693b7535ec096604cf99f92df67c753efb70c5e49cf6530434f7e0436eea8287244399c6f68ab96f4cb81fd87a169832707b843ab2353d929ad85bc11a3ac32da563e5fc4c46b6ce68e9ea6b9a1df964ef7262c6173fa612e57ce5f10801e6069a38ffcad1948910217caf6c6236e7128c1f3dcbcc68963d7cbdc5bf91533b4fe1133c1ac5a8b8850f36af3d93b901269ad6065a8273a3902e2c295240866543880163234dae655ce004e31b5c185c5918cf43b723bd98a864cafb0e977659201670c7098c9bd41198be684c4a9f85715526c02f94e2464428a1a68e8a3de82889824b268db898e4d5ea8f24b93c66eb7646f814f50fd8db1d0f151030a36df5ac94792183d3acaa3571ee667bd32e6f"
+                            }
+                          },
+                          {
+                            "key": {
+                              "symbol": "p256_pubkey"
+                            },
+                            "val": {
+                              "bytes": "04cb912923d233aff971d1f4e252b8953c90b756992555293c4275f08709b15c3d1e6745a04caba20a09f1202435847c8ee980e350b91a800ed677c08093d50880"
+                            }
+                          },
+                          {
+                            "key": {
+                              "symbol": "pq_threshold"
+                            },
+                            "val": {
+                              "i128": "10000000000"
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 718400
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+              "key": {
+                "ledger_key_nonce": {
+                  "nonce": "801925984706572462"
+                }
+              },
+              "durability": "temporary",
+              "val": "void"
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 6511999
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_code": {
+              "ext": "v0",
+              "hash": "a41146d7d116b29faf18d228425fa97194e16df1d4f3e5d4f51c58ca557fcc6d",
+              "code": "746573745f636f6e74726163745f666f725f636f6e74726163745f69645f4341414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414144324b4d"
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 718400
+      }
+    ]
+  },
+  "events": []
+}

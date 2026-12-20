@@ -317,4 +317,132 @@ mod tests {
         bad_w[10] = if bad_w[10] == b'A' { b'B' } else { b'A' };
         assert_eq!(decode_w_strkey(&bad_w), Err(StrKeyError::InvalidChecksum));
     }
+
+    #[test]
+    fn boundary_sub_accounts_and_all_corridors_round_trip() {
+        let corridors = [
+            (CORRIDOR_KES_MPESA, "KES_MPESA"),
+            (CORRIDOR_EUR_SEPA, "EUR_SEPA"),
+            (CORRIDOR_USD_FEDWIRE, "USD_FEDWIRE"),
+            (CORRIDOR_NGN_NIP, "NGN_NIP"),
+            (CORRIDOR_RWA_TBILL, "RWA_TBILL"),
+            (255u8, "CUSTOM"),
+        ];
+
+        for &(code, expected_name) in &corridors {
+            assert_eq!(corridor_name(code), expected_name);
+            for &(sub_id, expiry) in &[(1u16, 0u32), (u16::MAX, u32::MAX)] {
+                let packed = MuxRouteId::pack(sub_id, code, expiry).unwrap();
+                let parsed = MuxRouteId::unpack_and_verify(packed).unwrap();
+                assert_eq!(parsed.sub_account_id, sub_id);
+                assert_eq!(parsed.corridor, code);
+                assert_eq!(parsed.expiry_epoch_sec, expiry);
+                if expiry == 0 {
+                    assert!(!parsed.is_expired(u64::MAX));
+                } else {
+                    assert!(!parsed.is_expired(expiry as u64));
+                    assert!(parsed.is_expired((expiry as u64) + 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forged_zero_fields_with_recomputed_crc8_are_rejected() {
+        let header_zero_sub: u64 = ((CORRIDOR_KES_MPESA as u64) << 40) | (1_800_000_000u64 << 8);
+        let crc_sub = crc8_atm(&header_zero_sub.to_be_bytes()[..7]);
+        let forged_zero_sub = header_zero_sub | (crc_sub as u64);
+        assert_eq!(
+            MuxRouteId::unpack_and_verify(forged_zero_sub),
+            Err(MuxIdError::ZeroSubAccount)
+        );
+
+        let header_zero_corr: u64 = (101u64 << 48) | (1_800_000_000u64 << 8);
+        let crc_corr = crc8_atm(&header_zero_corr.to_be_bytes()[..7]);
+        let forged_zero_corr = header_zero_corr | (crc_corr as u64);
+        assert_eq!(
+            MuxRouteId::unpack_and_verify(forged_zero_corr),
+            Err(MuxIdError::ZeroCorridor)
+        );
+    }
+
+    #[test]
+    fn strkey_version_confusion_between_c_and_w_is_rejected() {
+        let contract = [0x3Au8; 32];
+        let c_key = encode_c_strkey(&contract);
+        let mux_id = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let w_key = encode_w_strkey(&contract, mux_id);
+
+        assert_eq!(decode_w_strkey(&c_key), Err(StrKeyError::InvalidLength));
+        assert_eq!(decode_c_strkey(&w_key), Err(StrKeyError::InvalidLength));
+
+        // 69-char payload with valid CRC16 but C-contract version byte instead of W-muxed byte.
+        let mut raw_w = [0u8; 43];
+        raw_w[0] = VERSION_CONTRACT;
+        raw_w[1..33].copy_from_slice(&contract);
+        raw_w[33..41].copy_from_slice(&mux_id.to_be_bytes());
+        let crc_w = crc16_xmodem(&raw_w[..41]);
+        raw_w[41] = (crc_w & 0xFF) as u8;
+        raw_w[42] = (crc_w >> 8) as u8;
+        let mut wrong_ver_w = [0u8; MUXED_CONTRACT_STRKEY_LEN];
+        base32_encode(&raw_w, &mut wrong_ver_w);
+        assert_eq!(
+            decode_w_strkey(&wrong_ver_w),
+            Err(StrKeyError::InvalidVersionByte)
+        );
+
+        // 56-char payload with valid CRC16 but W-muxed version byte instead of C-contract byte.
+        let mut raw_c = [0u8; 35];
+        raw_c[0] = VERSION_MUXED_CONTRACT;
+        raw_c[1..33].copy_from_slice(&contract);
+        let crc_c = crc16_xmodem(&raw_c[..33]);
+        raw_c[33] = (crc_c & 0xFF) as u8;
+        raw_c[34] = (crc_c >> 8) as u8;
+        let mut wrong_ver_c = [0u8; CONTRACT_STRKEY_LEN];
+        base32_encode(&raw_c, &mut wrong_ver_c);
+        assert_eq!(
+            decode_c_strkey(&wrong_ver_c),
+            Err(StrKeyError::InvalidVersionByte)
+        );
+    }
+
+    #[test]
+    fn strkey_invalid_characters_and_lengths_are_rejected() {
+        let contract = [0x19u8; 32];
+        let c_key = encode_c_strkey(&contract);
+        let mux_id = MuxRouteId::pack(404, CORRIDOR_NGN_NIP, 0).unwrap();
+        let w_key = encode_w_strkey(&contract, mux_id);
+
+        assert_eq!(decode_c_strkey(b""), Err(StrKeyError::InvalidLength));
+        assert_eq!(decode_c_strkey(&c_key[..55]), Err(StrKeyError::InvalidLength));
+        assert_eq!(decode_w_strkey(b""), Err(StrKeyError::InvalidLength));
+        assert_eq!(decode_w_strkey(&w_key[..68]), Err(StrKeyError::InvalidLength));
+
+        for &bad_byte in &[b'0', b'1', b'8', b'9', b'a'] {
+            let mut bad_c = c_key;
+            bad_c[5] = bad_byte;
+            assert_eq!(decode_c_strkey(&bad_c), Err(StrKeyError::InvalidCharacter));
+
+            let mut bad_w = w_key;
+            bad_w[12] = bad_byte;
+            assert_eq!(decode_w_strkey(&bad_w), Err(StrKeyError::InvalidCharacter));
+        }
+    }
+
+    #[test]
+    fn strkey_nonzero_trailing_padding_bits_are_rejected() {
+        let contract = [0x55u8; 32];
+        let mux_id = MuxRouteId::pack(505, CORRIDOR_RWA_TBILL, 0).unwrap();
+        let mut w_key = encode_w_strkey(&contract, mux_id);
+
+        // 43 bytes = 344 bits encoded into 69 Base32 chars = 345 bits, leaving 1 trailing pad bit.
+        let last_ch = w_key[MUXED_CONTRACT_STRKEY_LEN - 1];
+        let pos = BASE32_ALPHABET.iter().position(|&b| b == last_ch).unwrap();
+        w_key[MUXED_CONTRACT_STRKEY_LEN - 1] = BASE32_ALPHABET[pos ^ 1];
+
+        assert_eq!(
+            decode_w_strkey(&w_key),
+            Err(StrKeyError::NonZeroPaddingBits)
+        );
+    }
 }
