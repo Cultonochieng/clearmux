@@ -11,8 +11,8 @@ pub const ML_DSA_65_PK_LEN: u32 = 1952;
 pub const ML_DSA_65_SIG_LEN: u32 = 3309;
 pub const PQ_CONTEXT: &[u8] = b"CLEARMUX-PQ-V1";
 
-const MIN_PERSISTENT_TTL: u32 = 17_280;
 const BUMP_PERSISTENT_TTL: u32 = 518_400;
+const MIN_PERSISTENT_TTL: u32 = BUMP_PERSISTENT_TTL - 17_280;
 const DAILY_SPEND_TTL: u32 = 17_280;
 
 const B64URL_ALPHABET: &[u8; 64] =
@@ -34,6 +34,7 @@ pub enum TreasuryError {
     PostQuantumCoSigRequired = 10,
     InvalidPqSignatureLength = 11,
     ArithmeticOverflow = 12,
+    VaultAlreadyBound = 13,
 }
 
 #[contracttype]
@@ -71,6 +72,7 @@ pub enum TreasuryKey {
     Config,
     AllowedRecipient(Address),
     DailySpend(u64),
+    Vault,
 }
 
 #[contract]
@@ -104,6 +106,24 @@ impl ClearMuxTreasury {
         env.storage()
             .instance()
             .extend_ttl(MIN_PERSISTENT_TTL, BUMP_PERSISTENT_TTL);
+    }
+
+    pub fn bind_vault(env: Env, vault: Address) -> Result<(), TreasuryError> {
+        load_config(&env)?;
+        let key = TreasuryKey::Vault;
+        if env.storage().instance().has(&key) {
+            return Err(TreasuryError::VaultAlreadyBound);
+        }
+        env.current_contract_address().require_auth();
+        env.storage().instance().set(&key, &vault);
+        env.storage()
+            .instance()
+            .extend_ttl(MIN_PERSISTENT_TTL, BUMP_PERSISTENT_TTL);
+        Ok(())
+    }
+
+    pub fn get_vault(env: Env) -> Option<Address> {
+        env.storage().instance().get(&TreasuryKey::Vault)
     }
 
     pub fn allow_recipient(env: Env, recipient: Address, allowed: bool) -> Result<(), TreasuryError> {
@@ -178,6 +198,7 @@ impl CustomAccountInterface for ClearMuxTreasury {
         auth_contexts: Vec<Context>,
     ) -> Result<(), TreasuryError> {
         let cfg = load_config(&env)?;
+        let bound_vault: Option<Address> = env.storage().instance().get(&TreasuryKey::Vault);
 
         // 1. Validate WebAuthn authenticatorData structure (min 37 bytes, User Present bit set).
         if signatures.authenticator_data.len() < 37 {
@@ -207,13 +228,15 @@ impl CustomAccountInterface for ClearMuxTreasury {
 
         // 4. Evaluate Soroban Context Rules across all authorized sub-invocations.
         let sweep_sym = Symbol::new(&env, "sweep_sub_account");
-        let mut requires_pq = false;
+        let mut requires_pq = auth_contexts.is_empty();
         let mut batch_spend: i128 = 0;
 
         for ctx in auth_contexts.iter() {
             match ctx {
                 Context::Contract(contract_ctx) => {
-                    if contract_ctx.fn_name == sweep_sym {
+                    if contract_ctx.fn_name == sweep_sym
+                        && bound_vault.as_ref() == Some(&contract_ctx.contract)
+                    {
                         let recipient_val = contract_ctx
                             .args
                             .get(2)
@@ -378,7 +401,9 @@ mod test {
     use rand_core::OsRng;
     use sha2::{Digest, Sha256};
     use soroban_sdk::auth::{ContractContext, InvokerContractAuthEntry};
-    use soroban_sdk::testutils::{Address as _, Ledger, MuxedAddress as _};
+    use soroban_sdk::testutils::{
+        storage::Instance as _, Address as _, Ledger, MuxedAddress as _,
+    };
     use soroban_sdk::{token, vec, IntoVal, MuxedAddress, Val};
 
     struct SignerKeys {
@@ -475,6 +500,7 @@ mod test {
 
         // Allowlist recipient via mocked auth for setup, then test real __check_auth directly.
         env.mock_all_auths();
+        treasury_client.bind_vault(&dummy_vault);
         treasury_client.allow_recipient(&recipient, &true);
         assert!(treasury_client.is_recipient_allowed(&recipient));
 
@@ -608,6 +634,70 @@ mod test {
     }
 
     #[test]
+    fn passkey_only_sweep_requires_the_bound_vault() {
+        let (env, treasury_id, _client, keys, recipient, token, arbitrary_contract) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        let payload = [0x42u8; 32];
+        let payload_bytes = BytesN::from_array(&env, &payload);
+        let unbound_contract = Address::generate(&env);
+        assert_ne!(unbound_contract, arbitrary_contract);
+        let contexts = sweep_ctx(&env, &unbound_contract, &token, &recipient, 450_0000000);
+
+        let result = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &payload_bytes,
+            sign_bundle(&env, &keys, &payload, false).into_val(&env),
+            &contexts,
+        );
+        assert_eq!(result, Err(Ok(TreasuryError::PostQuantumCoSigRequired)));
+    }
+
+    #[test]
+    fn passkey_only_auth_without_context_requires_post_quantum_signature() {
+        let (env, treasury_id, _client, keys, _recipient, _token, _vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        let payload = [0x24u8; 32];
+        let payload_bytes = BytesN::from_array(&env, &payload);
+        let result = env.try_invoke_contract_check_auth::<TreasuryError>(
+            &treasury_id,
+            &payload_bytes,
+            sign_bundle(&env, &keys, &payload, false).into_val(&env),
+            &Vec::new(&env),
+        );
+
+        assert_eq!(result, Err(Ok(TreasuryError::PostQuantumCoSigRequired)));
+    }
+
+    #[test]
+    fn vault_binding_is_immutable() {
+        let (env, _treasury_id, client, _keys, _recipient, _token, vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        assert_eq!(client.get_vault(), Some(vault));
+        let replacement = Address::generate(&env);
+        assert_eq!(
+            client.try_bind_vault(&replacement),
+            Err(Ok(TreasuryError::VaultAlreadyBound))
+        );
+    }
+
+    #[test]
+    fn treasury_instance_renews_within_one_day_of_expiry() {
+        let (env, treasury_id, client, _keys, _recipient, _token, _vault) =
+            setup_treasury(1_000_0000000, 5_000_0000000);
+        env.ledger().with_mut(|li| {
+            li.sequence_number += BUMP_PERSISTENT_TTL - 18_400;
+        });
+        let before = env.as_contract(&treasury_id, || env.storage().instance().get_ttl());
+        assert!(before > 17_280);
+        assert!(before < MIN_PERSISTENT_TTL);
+
+        client.update_policy(&1_000_0000000, &5_000_0000000);
+
+        let after = env.as_contract(&treasury_id, || env.storage().instance().get_ttl());
+        assert!(after >= BUMP_PERSISTENT_TTL - 1);
+    }
+
+    #[test]
     fn omnibus_and_treasury_end_to_end_sweep() {
         let env = Env::default();
         env.mock_all_auths();
@@ -633,7 +723,9 @@ mod test {
         let sac_admin = token::StellarAssetClient::new(&env, &token_id);
         let token_client = token::TokenClient::new(&env, &token_id);
 
-        let vault_id = env.register(ClearMuxOmnibus, (&treasury_id, &operator));
+        let vault_id = env.register(ClearMuxOmnibus, (&treasury_id, &operator, &token_id));
+        let treasury_client = ClearMuxTreasuryClient::new(&env, &treasury_id);
+        treasury_client.bind_vault(&vault_id);
         let vault_client = ClearMuxOmnibusClient::new(&env, &vault_id);
 
         sac_admin.mint(&payer, &5_000_0000000);
@@ -687,6 +779,7 @@ mod test {
         let dummy_vault = Address::generate(&env);
 
         env.mock_all_auths();
+        treasury_client.bind_vault(&dummy_vault);
         treasury_client.allow_recipient(&recipient, &true);
 
         (

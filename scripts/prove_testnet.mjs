@@ -138,14 +138,7 @@ const EXPLORER_BASE = 'https://stellar.expert/explorer/testnet';
 const PQ_CONTEXT = new TextEncoder().encode('CLEARMUX-PQ-V1');
 const ORIGIN = 'https://cultonochieng.github.io';
 
-// Public deterministic 32-byte Testnet-only demo vectors so the live operator console
-// can simulate __check_auth directly against the deployed Testnet treasury contract.
-const DEMO_P256_SEED_HEX = '7c3a91e4f05b2d864193c7a2e851b04d6f29a8c3e17450b2d96c83f10a4e72b5';
-const DEMO_PQ_SEED_HEX = '3e8f14c9a275b06d41e29873cf5a01b486d2e790c351a48f26b90d73e15c8a42';
-
-const KEYS_CACHE_PATH =
-  process.env.CLEARMUX_KEYS_FILE ||
-  path.join(os.tmpdir(), 'clearmux-testnet-keys.json');
+const KEYS_CACHE_DIR = path.join(os.homedir(), '.config', 'clearmux');
 
 function hexToBytes(hex) {
   return Uint8Array.from(Buffer.from(hex, 'hex'));
@@ -190,14 +183,30 @@ function makeMuxedContractAddress(contractId, rawMuxedId) {
 }
 
 function deriveDualKeys() {
-  const p256SecretKey = hexToBytes(DEMO_P256_SEED_HEX);
-  const p256PublicKey = p256.getPublicKey(p256SecretKey, false);
-  const pqKeys = ml_dsa65.keygen(hexToBytes(DEMO_PQ_SEED_HEX));
+  let p256SecretKey;
+  let p256PublicKey;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = crypto.randomBytes(32);
+    try {
+      p256PublicKey = p256.getPublicKey(candidate, false);
+      p256SecretKey = candidate;
+      break;
+    } catch {
+      // Retry if random bytes are outside the P-256 scalar range.
+    }
+  }
+  if (!p256SecretKey || !p256PublicKey) {
+    throw new Error('Unable to generate a P-256 signing key');
+  }
+  const pqSeed = crypto.randomBytes(32);
+  const pqKeys = ml_dsa65.keygen(pqSeed);
   return {
     p256SecretKey,
     p256PublicKey,
     pqSecretKey: pqKeys.secretKey,
     pqPublicKey: pqKeys.publicKey,
+    p256SeedHex: p256SecretKey.toString('hex'),
+    pqSeedHex: pqSeed.toString('hex'),
   };
 }
 
@@ -394,10 +403,15 @@ async function main() {
   const operator = Keypair.random();
   const payer = Keypair.random();
   const payoutRecipient = Keypair.random();
+  const dualKeys = deriveDualKeys();
+  const keysCachePath = path.join(
+    KEYS_CACHE_DIR,
+    `testnet-keys-${Date.now()}.json`,
+  );
 
-  fs.mkdirSync(path.dirname(KEYS_CACHE_PATH), { recursive: true });
+  fs.mkdirSync(KEYS_CACHE_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(
-    KEYS_CACHE_PATH,
+    keysCachePath,
     JSON.stringify(
       {
         createdAt: new Date().toISOString(),
@@ -408,12 +422,18 @@ async function main() {
           publicKey: payoutRecipient.publicKey(),
           secret: payoutRecipient.secret(),
         },
+        treasurySigner: {
+          p256SeedHex: dualKeys.p256SeedHex,
+          pqSeedHex: dualKeys.pqSeedHex,
+        },
       },
       null,
       2,
     ),
-    { mode: 0o600 },
+    { flag: 'wx', mode: 0o600 },
   );
+  fs.chmodSync(keysCachePath, 0o600);
+  console.log(`Saved generated Testnet signing keys to ${keysCachePath} (mode 0600).`);
 
   console.log('Funding deployer via Friendbot (single call), then creating operator/payer/recipient in 1 tx...');
   await fundViaFriendbot(deployer.publicKey());
@@ -446,7 +466,6 @@ async function main() {
   const fundRes = await sendAndConfirm(server, createTx);
   console.log(`All 4 Testnet accounts funded in 1 tx (${fundRes.hash}, ledger #${fundRes.ledger}).`);
 
-  const dualKeys = deriveDualKeys();
   const tokenContractId = Asset.native().contractId(Networks.TESTNET);
   const pqThresholdStroops = 1000_0000000n;
   const dailyCapStroops = 5000_0000000n;
@@ -489,11 +508,25 @@ async function main() {
       constructorArgs: [
         Address.fromString(treasuryContractId).toScVal(),
         Address.fromString(operator.publicKey()).toScVal(),
+        Address.fromString(tokenContractId).toScVal(),
       ],
     }),
   );
   const omnibusContractId = Address.fromScVal(omnibusDeploy.poll.returnValue).toString();
   console.log(`clearmux_omnibus deployed: ${omnibusContractId} (tx ${omnibusDeploy.hash})`);
+
+  console.log('Binding the treasury to the newly deployed omnibus vault...');
+  const txBind = await runTreasuryAuthedCall(
+    server,
+    deployer,
+    treasuryContractId,
+    'bind_vault',
+    [Address.fromString(omnibusContractId).toScVal()],
+    treasuryContractId,
+    dualKeys,
+    true,
+  );
+  console.log(`  confirmed: ${txBind.hash} (ledger #${txBind.ledger})`);
 
   const proofTxs = [];
 
@@ -840,10 +873,6 @@ async function main() {
       validEurSepa: validEurW.toString(),
       tamperedCrc8: tamperedKeW.toString(),
     },
-    demoSeeds: {
-      p256SeedHex: DEMO_P256_SEED_HEX,
-      pqSeedHex: DEMO_PQ_SEED_HEX,
-    },
     pqThresholdStroops: pqThresholdStroops.toString(),
     dailyCapStroops: dailyCapStroops.toString(),
     pqRejectionObserved,
@@ -855,7 +884,49 @@ async function main() {
   const serialized = JSON.stringify(proofBundle, null, 2) + '\n';
   fs.writeFileSync(path.join(ROOT, 'deployments/testnet.proof.json'), serialized);
   fs.writeFileSync(path.join(ROOT, 'web/src/data/testnetProof.json'), serialized);
-  console.log('Wrote deployments/testnet.proof.json and web/src/data/testnetProof.json successfully.');
+  const readmePath = path.join(ROOT, 'README.md');
+  const readme = fs.readFileSync(readmePath, 'utf8');
+  const startMarker = '<!-- GENERATED_TESTNET_DEPLOYMENT_START -->';
+  const endMarker = '<!-- GENERATED_TESTNET_DEPLOYMENT_END -->';
+  if (!readme.includes(startMarker) || !readme.includes(endMarker)) {
+    throw new Error('README is missing the generated Testnet deployment markers');
+  }
+  const proofRows = proofTxs
+    .map(
+      (tx) =>
+        `| ${tx.label} | ${tx.curve} | \`${tx.ledger}\` | [\`${tx.txHash.slice(0, 8)}...\`](${EXPLORER_BASE}/tx/${tx.txHash}) |`,
+    )
+    .join('\n');
+  const deploymentSection = [
+    '## Verified Protocol 30 Testnet deployment',
+    '',
+    'These IDs, hashes, and transactions were generated by the latest `scripts/prove_testnet.mjs` run.',
+    '',
+    '| Artifact | Value |',
+    '| :--- | :--- |',
+    `| \`clearmux_omnibus\` Contract ID | [\`${omnibusContractId}\`](${EXPLORER_BASE}/contract/${omnibusContractId}) |`,
+    `| \`clearmux_omnibus.wasm\` SHA-256 | \`${omnibusSha}\` (${omnibusWasm.length} bytes) |`,
+    `| \`clearmux_treasury\` Contract ID | [\`${treasuryContractId}\`](${EXPLORER_BASE}/contract/${treasuryContractId}) |`,
+    `| \`clearmux_treasury.wasm\` SHA-256 | \`${treasurySha}\` (${treasuryWasm.length} bytes) |`,
+    `| Native XLM SAC (Testnet) | \`${tokenContractId}\` |`,
+    `| Sample valid \`KES_MPESA\` W-address | \`${validKeW.toString()}\` |`,
+    `| Sample tampered CRC8 W-address | \`${tamperedKeW.toString()}\` |`,
+    '',
+    '### Confirmed Testnet proof transactions',
+    '',
+    '| Flow | Auth / Primitive | Ledger | Transaction |',
+    '| :--- | :--- | ---: | :--- |',
+    proofRows,
+    '',
+    'The proof bundle is stored in [deployments/testnet.proof.json](deployments/testnet.proof.json).',
+  ].join('\n');
+  const generatedBlock = `${startMarker}\n\n${deploymentSection}\n\n${endMarker}`;
+  const updatedReadme = readme.replace(
+    new RegExp(`${startMarker}[\\s\\S]*?${endMarker}`),
+    generatedBlock,
+  );
+  fs.writeFileSync(readmePath, updatedReadme);
+  console.log('Updated both proof JSON files and the generated Testnet deployment section in README.md.');
 }
 
 main().catch((err) => {

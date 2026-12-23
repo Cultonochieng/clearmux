@@ -1,13 +1,27 @@
 import { useState } from 'react';
 import { CheckCircle2, Cpu, KeyRound, Lock, ShieldAlert, ShieldCheck } from 'lucide-react';
-import type { DualSignSimulationResult, TestnetProofBundle } from '../types';
+import type {
+  DualSignSimulationResult,
+  TestnetProofBundle,
+  VisitorTreasurySandbox,
+} from '../types';
 
 interface Props {
   proof: TestnetProofBundle;
-  onSimulateSweep: (amountUnits: number, includePq: boolean, useBadRecipient: boolean) => Promise<DualSignSimulationResult>;
+  onCreateSandbox: (onProgress: (message: string) => void) => Promise<VisitorTreasurySandbox>;
+  onSimulateSweep: (
+    sandbox: VisitorTreasurySandbox,
+    amountUnits: number,
+    includePq: boolean,
+    useBadRecipient: boolean,
+  ) => Promise<DualSignSimulationResult>;
 }
 
-export function TreasurySignerTab({ proof, onSimulateSweep }: Props) {
+export function TreasurySignerTab({ proof, onCreateSandbox, onSimulateSweep }: Props) {
+  const [sandbox, setSandbox] = useState<VisitorTreasurySandbox | null>(null);
+  const [creating, setCreating] = useState<boolean>(false);
+  const [progress, setProgress] = useState<string>('');
+  const [setupError, setSetupError] = useState<string | null>(null);
   const [amountUnits, setAmountUnits] = useState<number>(1250);
   const [includePq, setIncludePq] = useState<boolean>(false);
   const [useBadRecipient, setUseBadRecipient] = useState<boolean>(false);
@@ -19,6 +33,19 @@ export function TreasurySignerTab({ proof, onSimulateSweep }: Props) {
   const dailyCapUnits = Number(BigInt(proof.dailyCapStroops) / 10_000_000n);
   const thresholdTriggered = amountUnits >= pqThresholdUnits;
 
+  const createSandbox = async () => {
+    setCreating(true);
+    setSetupError(null);
+    try {
+      const created = await onCreateSandbox(setProgress);
+      setSandbox(created);
+    } catch (err) {
+      setSetupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreating(false);
+    }
+  };
+
   const runSimulation = async (
     nextAmount = amountUnits,
     nextPq = includePq,
@@ -27,7 +54,8 @@ export function TreasurySignerTab({ proof, onSimulateSweep }: Props) {
     setSimulating(true);
     setError(null);
     try {
-      const res = await onSimulateSweep(nextAmount, nextPq, nextBadRecipient);
+      if (!sandbox) return;
+      const res = await onSimulateSweep(sandbox, nextAmount, nextPq, nextBadRecipient);
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -37,6 +65,65 @@ export function TreasurySignerTab({ proof, onSimulateSweep }: Props) {
   };
 
   return (
+    <div className="space-y-5">
+      <section className="bg-[#0f131c] border border-[#1e2433] rounded-lg p-5 space-y-4">
+        <div>
+          <p className="text-[11px] font-mono uppercase tracking-[0.16em] text-[#eab308]">
+            Visitor-owned Testnet sandbox
+          </p>
+          <h2 className="text-lg font-semibold text-[#f4f1ea] mt-1">
+            {sandbox ? 'Your treasury sandbox is ready' : 'Create your own treasury sandbox'}
+          </h2>
+          <p className="text-sm text-[#94a3b8] mt-1">
+            This creates isolated testnet contracts and funds a sample sub-account. Signing keys are generated in this browser session and are not saved or sent to a server.
+          </p>
+        </div>
+        {!sandbox ? (
+          <div className="space-y-3">
+            <button
+              type="button"
+              disabled={creating}
+              onClick={() => void createSandbox()}
+              className="px-4 py-2.5 rounded-md bg-[#eab308] hover:bg-[#facc15] text-[#090b10] font-semibold text-sm transition cursor-pointer disabled:opacity-50"
+            >
+              {creating ? 'Creating isolated testnet contracts...' : 'Create my testnet sandbox'}
+            </button>
+            {progress && <p role="status" className="text-xs font-mono text-[#cbd5e1]">{progress}</p>}
+            {setupError && (
+              <p className="text-xs font-mono text-[#fecdd3]" role="alert">{setupError}</p>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <dl className="grid gap-2 text-xs font-mono sm:grid-cols-2">
+              <div className="rounded border border-[#252b3b] bg-[#090b10] p-3">
+                <dt className="text-[#94a3b8]">Visitor vault</dt>
+                <dd className="mt-1 break-all text-[#f4f1ea]">{sandbox.omnibusContractId}</dd>
+              </div>
+              <div className="rounded border border-[#252b3b] bg-[#090b10] p-3">
+                <dt className="text-[#94a3b8]">Visitor treasury</dt>
+                <dd className="mt-1 break-all text-[#f4f1ea]">{sandbox.treasuryContractId}</dd>
+              </div>
+            </dl>
+            <ul className="flex flex-wrap gap-x-4 gap-y-2 text-xs font-mono">
+              {sandbox.transactions.map((transaction) => (
+                <li key={transaction.txHash}>
+                  <a
+                    href={`${proof.explorerBase}/tx/${transaction.txHash}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[#6ee7b7] hover:text-[#a7f3d0]"
+                  >
+                    {transaction.label} ↗
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+
+      {sandbox ? (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       {/* Left: Dual-Curve Authorization Controls */}
       <section className="lg:col-span-6 bg-[#0f131c] border border-[#1e2433] rounded-lg p-5 space-y-5">
@@ -276,6 +363,12 @@ export function TreasurySignerTab({ proof, onSimulateSweep }: Props) {
           </div>
         )}
       </section>
+    </div>
+      ) : (
+        <div className="rounded-lg border border-[#1e2433] bg-[#090b10] p-5 text-sm text-[#94a3b8]">
+          Create the sandbox above to enable the signing and policy simulations.
+        </div>
+      )}
     </div>
   );
 }

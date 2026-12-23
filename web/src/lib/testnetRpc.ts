@@ -12,11 +12,8 @@ import {
   scValToNative,
 } from '@stellar/stellar-sdk';
 import { bytesToHex, decodeCStrKey, packMuxRouteId } from './muxId';
-import {
-  deriveDualSignerFromSeeds,
-  ML_DSA_65_SIG_BYTES,
-  signTreasuryPayload,
-} from './pqAuth';
+import { ML_DSA_65_SIG_BYTES, signTreasuryPayload } from './pqAuth';
+import type { VisitorTreasurySandbox } from '../types';
 import type {
   DualSignSimulationResult,
   LiveAccountingSnapshot,
@@ -322,6 +319,7 @@ export async function runLiveBrowserSettlement(
 
 export async function simulateDualCurveSweep(
   proof: TestnetProofBundle,
+  sandbox: VisitorTreasurySandbox,
   amountUnits: number,
   includePq: boolean,
   useBadRecipient: boolean,
@@ -329,7 +327,7 @@ export async function simulateDualCurveSweep(
   const server = new rpc.Server(proof.rpcUrl);
   const amountStroops = BigInt(Math.round(amountUnits)) * 10_000_000n;
   const pqThreshold = BigInt(proof.pqThresholdStroops);
-  const recipientStr = useBadRecipient ? Keypair.random().publicKey() : proof.payoutRecipient;
+  const recipientStr = useBadRecipient ? Keypair.random().publicKey() : sandbox.payoutRecipient;
 
   const args = [
     nativeToScVal(101, { type: 'u32' }),
@@ -345,7 +343,7 @@ export async function simulateDualCurveSweep(
   })
     .addOperation(
       Operation.invokeContractFunction({
-        contract: proof.omnibusContractId,
+        contract: sandbox.omnibusContractId,
         function: 'sweep_sub_account',
         args,
       }),
@@ -359,7 +357,6 @@ export async function simulateDualCurveSweep(
   }
 
   const validUntil = sim1.latestLedger + 100;
-  const dualKeys = deriveDualSignerFromSeeds(proof.demoSeeds.p256SeedHex, proof.demoSeeds.pqSeedHex);
   const rawAuths = sim1.result?.auth ?? [];
 
   let capturedPayloadHex = '';
@@ -372,7 +369,7 @@ export async function simulateDualCurveSweep(
       entry,
       async (_preimage, payload32) => {
         capturedPayloadHex = '0x' + bytesToHex(payload32);
-        const bundle = signTreasuryPayload(payload32, dualKeys, includePq);
+        const bundle = signTreasuryPayload(payload32, sandbox.dualKeys, includePq);
         capturedChallenge = bundle.challengeB64Url;
 
         const sigScVal = nativeToScVal(
@@ -395,7 +392,7 @@ export async function simulateDualCurveSweep(
       },
       validUntil,
       Networks.TESTNET,
-      proof.treasuryContractId,
+      sandbox.treasuryContractId,
     );
     authEntryBytes += signed.toXdr().length;
     signedAuths.push(signed);
@@ -408,7 +405,7 @@ export async function simulateDualCurveSweep(
   })
     .addOperation(
       Operation.invokeContractFunction({
-        contract: proof.omnibusContractId,
+        contract: sandbox.omnibusContractId,
         function: 'sweep_sub_account',
         args,
         auth: signedAuths,

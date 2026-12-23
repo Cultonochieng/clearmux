@@ -1,3 +1,5 @@
+import type { DualSignerMaterial } from './lib/pqAuth';
+
 export interface ProofTxRecord {
   id: string;
   label: string;
@@ -26,10 +28,6 @@ export interface TestnetProofBundle {
     validKeMpesa: string;
     validEurSepa: string;
     tamperedCrc8: string;
-  };
-  demoSeeds: {
-    p256SeedHex: string;
-    pqSeedHex: string;
   };
   pqThresholdStroops: string;
   dailyCapStroops: string;
@@ -85,4 +83,17 @@ export interface DualSignSimulationResult {
   pqSigBytes: number;
   payloadHex: string;
   challengeB64Url: string;
+}
+
+export interface TreasurySandboxTx {
+  label: string;
+  txHash: string;
+}
+
+export interface VisitorTreasurySandbox {
+  omnibusContractId: string;
+  treasuryContractId: string;
+  payoutRecipient: string;
+  dualKeys: DualSignerMaterial;
+  transactions: TreasurySandboxTx[];
 }

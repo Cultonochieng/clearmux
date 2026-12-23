@@ -2,9 +2,8 @@
 
 Omnibus `CAP-0084` W-address settlement vault, self-service misrouted deposit quarantine, and dual-curve WebAuthn `secp256r1` + `CAP-0087` NIST FIPS-204 `ML-DSA-65` smart treasury built for Stellar Soroban (Protocol 30).
 
-- Live operator console (connected to Protocol 30 Testnet RPC): https://cultonochieng.github.io/clearmux/
-- Omnibus vault (`clearmux_omnibus`): [`CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ`](https://stellar.expert/explorer/testnet/contract/CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ)
-- Dual-curve treasury (`clearmux_treasury`): [`CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU`](https://stellar.expert/explorer/testnet/contract/CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU)
+- Console URL: https://cultonochieng.github.io/clearmux/
+- Testnet contract IDs, Wasm hashes, and proof transactions: see the generated deployment section below
 
 ## Who ClearMux is built for
 
@@ -33,59 +32,64 @@ Every 64-bit routing ID embedded inside a 69-character `W...` StrKey (SEP-23 ver
 
 ### 2. Omnibus settlement vault and quarantine ledger (`contracts/omnibus-vault`)
 
-`clearmux_omnibus` (19,024 bytes optimized Wasm) enforces the balance-sheet equation `SAC.balance(vault) == total_sub_ledgers + total_quarantined` across two deposit paths:
+`clearmux_omnibus` (20,001 bytes optimized Wasm) enforces the balance-sheet equation `SAC.balance(vault) == total_sub_ledgers + total_quarantined` across two deposit paths:
 
 - Atomic `settle_muxed`: validates non-zero amount, contract destination match, and a `Temporary` storage replay nonce `(payer, client_nonce)`. It pulls funds through the SEP-41 token client using the caller's `MuxedAddress` so canonical `CAP-0084` `to_muxed_id` transfer events emit on-chain, then checks the packed routing ID. Valid deposits credit `SubBalance(sub_account_id, token)` and bump `Persistent` TTL watermarks. Bare `C...` deposits, CRC8 mismatches, corridor mismatches, inactive sub-accounts, or expired windows never vanish into limbo: the contract mints a numbered `QuarantineTicket` that the original depositor can refund via `reclaim_quarantined` (even when the vault is paused) or correct in place via `reattribute_quarantined` with zero support tickets.
-- Direct push reconciliation (`reconcile_direct_push`): if a legacy wallet calls `SAC.transfer` directly against the vault outside `settle_muxed`, `get_accounting_snapshot` flags the exact `unattributed_delta = sac_balance - (sub_ledgers + quarantined)`. The operator then books that surplus through the same clearance and quarantine rules.
+- Direct push reconciliation (`reconcile_direct_push`): if a legacy wallet calls `SAC.transfer` directly against the vault outside `settle_muxed`, `get_accounting_snapshot` flags the exact `unattributed_delta = sac_balance - (sub_ledgers + quarantined)`. The operator books a selected amount no larger than that surplus, so separate pushes can be credited to their own depositors. The token must be on the vault's treasury-controlled allowlist.
 
 ### 3. WebAuthn P-256 + CAP-0087 ML-DSA-65 smart treasury (`contracts/pq-treasury`)
 
-`clearmux_treasury` (12,475 bytes optimized Wasm) implements Soroban's `CustomAccountInterface` (`__check_auth`) and acts as `clearmux_omnibus`'s sole `treasury` authority:
+`clearmux_treasury` (13,028 bytes optimized Wasm) implements Soroban's `CustomAccountInterface` (`__check_auth`) and acts as `clearmux_omnibus`'s sole `treasury` authority:
 
 - Every invocation verifies a FIDO2/WebAuthn `secp256r1` assertion (`authenticatorData` minimum 37-byte length and User Present bit, exact base64url `signature_payload` challenge match inside `clientDataJSON`, and Stellar Core's `env.crypto().secp256r1_verify`).
 - Context inspection parses `auth_contexts` directly: `sweep_sub_account` checks the recipient against a `Persistent` allowlist (`TreasuryError #7`) and enforces a `Temporary` UTC-day velocity counter (`TreasuryError #9`).
-- Any single sweep at or above `pq_threshold` (`1,000.00 XLM`), any cumulative same-day spend crossing `pq_threshold` (blocking split-transaction smurfing), or any admin call (`register_sub_account`, `allow_recipient`, `update_policy`) requires a 3,309-byte NIST FIPS-204 `ML-DSA-65` co-signature verified by Stellar Core's Protocol 30 host function `env.crypto().ml_dsa_65_verify` under domain-separation context `CLEARMUX-PQ-V1` (rejecting omissions with `TreasuryError #10`).
+- The passkey-only sweep path is limited to `sweep_sub_account` calls originating from the vault address bound once with `bind_vault`; other contract calls and callers need the post-quantum co-signature.
+- Any single sweep at or above `pq_threshold` (`1,000.00 XLM`), any cumulative same-day spend crossing `pq_threshold` (blocking split-transaction smurfing), or any admin call (`bind_vault`, `register_sub_account`, `allow_recipient`, `set_token_allowed`, `update_policy`) requires a 3,309-byte NIST FIPS-204 `ML-DSA-65` co-signature verified by Stellar Core's Protocol 30 host function `env.crypto().ml_dsa_65_verify` under domain-separation context `CLEARMUX-PQ-V1` (rejecting omissions with `TreasuryError #10`).
 - Storing the 1,952-byte `ML-DSA-65` public key once in `Instance` storage at deployment instead of repeating it in every authorization credential reduces per-transaction XDR payload size by 37%.
 
 ### 4. State-Archival TTL tiering and pre-flight CLI (`crates/clearmux-cli`)
 
-Replay nonces and daily velocity counters live strictly in `Temporary` storage so expired windows drop off ledger without rent accumulation. Active sub-account records, balances, and quarantine tickets live in `Persistent` storage and extend their TTL automatically on every write, backed by `bump_vault_ttl` and `clearmux-cli preflight-ttl`.
+Replay nonces and daily velocity counters live strictly in `Temporary` storage so expired windows drop off ledger without rent accumulation. Active sub-account records, balances, and quarantine tickets live in `Persistent` storage; writes renew entries to about 30 days when fewer than about 29 days remain. `bump_vault_ttl` and `clearmux-cli preflight-ttl` support explicit renewal and inspection.
 
 ## Browser cryptography and signing disclosure
 
-Every signature and policy check in the live operator console (`https://cultonochieng.github.io/clearmux/`) executes real cryptography against Stellar Protocol 30 Testnet RPC (`https://soroban-testnet.stellar.org`). Nothing in the verdict path is mocked or hard-coded.
+The console creates a visitor-owned pair of testnet contracts from the Wasm hashes in the proof bundle, binds the vault to its treasury, and seeds a sample sub-account. This creates real testnet transactions and requires a browser session with Web Crypto; it uses only testnet XLM.
 
-On the Dual-Curve Treasury tab, clicking any sweep preset constructs a real `sweep_sub_account` transaction, runs a recording `simulateTransaction` call to fetch the exact 32-byte Soroban `signature_payload` challenge, signs a real WebAuthn `authenticatorData || SHA-256(clientDataJSON)` digest client-side with `@noble/curves/p256` (low-S compact `secp256r1`), and (when post-quantum co-signing is selected) computes a real 3,309-byte NIST FIPS-204 `ML-DSA-65` signature client-side with `@noble/post-quantum` under context `CLEARMUX-PQ-V1`. The console then submits the signed `SorobanAuthorizationEntry` in enforcing `simulateTransaction` mode so Stellar Testnet Core executes `__check_auth`, `secp256r1_verify`, and `ml_dsa_65_verify` on-chain and returns the real host outcome.
+The Dual-Curve Treasury tab generates fresh P-256 and ML-DSA-65 signing keys in the browser for that sandbox. The private key bytes stay in component memory for the current page session: they are not stored in the repository, proof JSON, browser storage, or sent to a service. Sweep simulations sign a WebAuthn-shaped P-256 assertion and, when policy requires it, a 3,309-byte FIPS-204 ML-DSA-65 signature, then ask Testnet RPC to execute `__check_auth` and the host verification functions.
 
-To let any reviewer test the already-deployed `clearmux_treasury` contract (`CB5VCUE...`) directly in the browser without first deploying a fresh contract bound to their own YubiKey or TouchID device, the console derives the deterministic Testnet demo P-256 and ML-DSA-65 keypairs registered in that Testnet contract's `Instance` storage (matching `scripts/prove_testnet.mjs`). On the Omnibus tab, the interactive Testnet runner generates a fresh ephemeral Stellar `Keypair`, funds it through Testnet Friendbot, and submits real state-changing `settle_muxed` and `reclaim_quarantined` transactions on-chain.
+An earlier deployment published fixed demo signing seeds for its treasury. Those seeds are gone from the proof files and the console source, and they have no authority over the contracts listed below, which were deployed with keys generated at deploy time and kept off the repository.
+
+<!-- GENERATED_TESTNET_DEPLOYMENT_START -->
 
 ## Verified Protocol 30 Testnet deployment
 
-All contracts below were compiled with `stellar 30.1.0` (`wasm32v1-none`) and verified on `https://soroban-testnet.stellar.org` (Protocol 30):
+These IDs, hashes, and transactions were generated by the latest `scripts/prove_testnet.mjs` run.
 
 | Artifact | Value |
 | :--- | :--- |
-| `clearmux_omnibus` Contract ID | [`CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ`](https://stellar.expert/explorer/testnet/contract/CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ) |
-| `clearmux_omnibus.wasm` SHA-256 | `8c3386d3b9cd74756a2fb4a50bc543f71a200adaccd5bc3519dbcc9b4ec86154` (19,024 bytes) |
-| `clearmux_treasury` Contract ID | [`CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU`](https://stellar.expert/explorer/testnet/contract/CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU) |
-| `clearmux_treasury.wasm` SHA-256 | `59e5eba6fda9ef50775bc635eb37481bacd11d91f56ef8b77f7479e658973afa` (12,475 bytes) |
+| `clearmux_omnibus` Contract ID | [`CAF7BSJAUIPNUCLQ5ZHSVC5M44REGDWZYZO6LYBWQ2HCCJBVTY4RYMC3`](https://stellar.expert/explorer/testnet/contract/CAF7BSJAUIPNUCLQ5ZHSVC5M44REGDWZYZO6LYBWQ2HCCJBVTY4RYMC3) |
+| `clearmux_omnibus.wasm` SHA-256 | `b303a2d3b19525a2560ff3f011130de07cfdae961e9918a3674f37016d3d079c` (20001 bytes) |
+| `clearmux_treasury` Contract ID | [`CCF7XD55D4SI6GYSIJ2DBQMZ3TNZ3LHYG4F6GELXQO6A66OFGNURRC5N`](https://stellar.expert/explorer/testnet/contract/CCF7XD55D4SI6GYSIJ2DBQMZ3TNZ3LHYG4F6GELXQO6A66OFGNURRC5N) |
+| `clearmux_treasury.wasm` SHA-256 | `04accda01064b1ecd060050677853b7ffa7a6b7d11867f2882a4113fcfb57c59` (13028 bytes) |
 | Native XLM SAC (Testnet) | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` |
-| Sample valid `KES_MPESA` W-address | `WB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WADFAEAAAAAAM77QI` |
-| Sample tampered CRC8 W-address | `WB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WADFAEAAAAIAM7HTG` |
+| Sample valid `KES_MPESA` W-address | `WAF7BSJAUIPNUCLQ5ZHSVC5M44REGDWZYZO6LYBWQ2HCCJBVTY4RYADFAEAAAAAAM62UE` |
+| Sample tampered CRC8 W-address | `WAF7BSJAUIPNUCLQ5ZHSVC5M44REGDWZYZO6LYBWQ2HCCJBVTY4RYADFAEAAAAIAM6CXK` |
 
 ### Confirmed Testnet proof transactions
 
 | Flow | Auth / Primitive | Ledger | Transaction |
 | :--- | :--- | ---: | :--- |
-| Register Sub-Account #101 (`KES_MPESA`) | WebAuthn P-256 + ML-DSA-65 | `6349387` | [`a27cc84e...`](https://stellar.expert/explorer/testnet/tx/a27cc84eaa0e1b7697356cbfe5f23464c167fc8bef7513e3aa876957dd200a97) |
-| Valid `W...` deposit (`4,000.00 XLM` -> Cleared) | CAP-0084 `MuxedAddress` | `6349410` | [`e3105be2...`](https://stellar.expert/explorer/testnet/tx/e3105be271eb569e1efe183a368604ca4819e2bd6f1a75665fe378d213a2d85b) |
-| Tampered `W...` deposit (`125.00 XLM` -> Ticket #1) | CRC8 Quarantine | `6349418` | [`d0c4b5b5...`](https://stellar.expert/explorer/testnet/tx/d0c4b5b5b768d62c84ad8bbf38d8c5c22f3fe6e672b902f59392b8fed44990d8) |
-| Self-service `reclaim_quarantined(1)` (`125.00 XLM`) | Atomic depositor refund | `6349424` | [`f2c43f9b...`](https://stellar.expert/explorer/testnet/tx/f2c43f9b6e898dc96da4b3fc808f71462efb73317d39a537adf0687794a0be89) |
-| Routine sweep (`200.00 XLM` < `1,000` threshold) | WebAuthn P-256 only | `6349438` | [`af5350bd...`](https://stellar.expert/explorer/testnet/tx/af5350bd93861fede4aaabbc04976717d16afb9e74d0e694de9cf8a7d341b44b) |
-| Institutional sweep (`1,250.00 XLM` >= `1,000` threshold) | WebAuthn P-256 + ML-DSA-65 | `6349470` | [`7f11da79...`](https://stellar.expert/explorer/testnet/tx/7f11da79cd90f606345b9d9792522ed79a7325ba29b1f6c50171f11d71fd6641) |
-| State-Archival TTL extension (`bump_vault_ttl`) | Persistent TTL bump | `6349471` | [`f1b05e3c...`](https://stellar.expert/explorer/testnet/tx/f1b05e3cc8db9efc4df383f6f6bae64d33d0bc2276f87c8fd1c4e3583e58c299) |
+| Register Sub-Account #101 (KES_MPESA) | WebAuthn P-256 + ML-DSA-65 | `6400426` | [`cbe80763...`](https://stellar.expert/explorer/testnet/tx/cbe80763579aa5c94fb0f7dea10b7edb8e9c1c5a60f40616cdd7c0a926d2f81c) |
+| CAP-0084 W-Address Settlement (4,000 XLM) | CAP-0084 W-Address | `6400431` | [`ac9574b6...`](https://stellar.expert/explorer/testnet/tx/ac9574b61d9b18e1355d2497565140ea4c5339bfc0f875b17ff68d87160269a0) |
+| Mistyped W-Address Quarantine (125 XLM) | Self-Service Quarantine | `6400435` | [`ce4d4141...`](https://stellar.expert/explorer/testnet/tx/ce4d41413eb494682656d61c51568731f57a0cc7cb6dc579bfd4c726c5b01a64) |
+| Self-Service Quarantine Refund (Ticket #1) | Self-Service Quarantine | `6400439` | [`8b639198...`](https://stellar.expert/explorer/testnet/tx/8b63919810be02e080ffcdca08a15b55afc4280038af605e442639ff38357143) |
+| Routine Corridor Sweep (200 XLM) | WebAuthn P-256 | `6400442` | [`32d6cae0...`](https://stellar.expert/explorer/testnet/tx/32d6cae00d8fb7b88bc4fbdc01d1db598e960845de97f26866ead6eaaf4e11aa) |
+| High-Value Institutional Sweep (1,250 XLM) | WebAuthn P-256 + ML-DSA-65 | `6400444` | [`d46ee394...`](https://stellar.expert/explorer/testnet/tx/d46ee39440439335ef80f31e98e76d8577e68c834583c7c8d2870be338304d6b) |
+| State-Archival TTL Watermark Bump | CAP-0084 W-Address | `6400445` | [`9b6d4ed6...`](https://stellar.expert/explorer/testnet/tx/9b6d4ed642d17519ef4655b350b8e5792abe0731feaa4ed5b22e3ba866349814) |
 
-Full deployment metadata is stored in [deployments/testnet.proof.json](deployments/testnet.proof.json).
+The proof bundle is stored in [deployments/testnet.proof.json](deployments/testnet.proof.json).
+
+<!-- GENERATED_TESTNET_DEPLOYMENT_END -->
 
 ## Build, test, and verify locally
 
@@ -98,10 +102,10 @@ rustup target add wasm32v1-none
 cargo install --locked stellar-cli --version 30.1.0
 ```
 
-Run the full 34-test suite (30 Rust unit, cross-contract, and adversarial security tests plus 4 Vitest codec and UI tests) and inspect live Testnet state:
+Run the full 42-test suite (37 Rust unit, cross-contract, and adversarial security tests plus 5 Vitest codec, signing, and UI tests) and inspect live Testnet state:
 
 ```bash
-# 1. Run all 30 Rust tests (mux-id codec, omnibus quarantine & pause invariants,
+# 1. Run all 37 Rust tests (mux-id codec, omnibus quarantine & pause invariants,
 #    split-tx smurfing, WebAuthn UP/challenge checks, and live P-256 + ML-DSA-65 __check_auth)
 cargo test --workspace
 
@@ -111,12 +115,12 @@ sha256sum target/wasm32v1-none/release/clearmux_omnibus.wasm \
           target/wasm32v1-none/release/clearmux_treasury.wasm
 
 # 3. Decode a live CAP-0084 W-address and query Testnet TTL headroom
-cargo run -p clearmux-cli -- decode-w WB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WADFAEAAAAAAM77QI
+cargo run -p clearmux-cli -- decode-w WAF7BSJAUIPNUCLQ5ZHSVC5M44REGDWZYZO6LYBWQ2HCCJBVTY4RYADFAEAAAAAAM62UE
 cargo run -p clearmux-cli -- preflight-ttl \
-  --omnibus CB2RWLLFOSUXU3AWDI7FBQ27RXPPQR4KRSZKDI2XF7CEAWGODXC4WQFJ \
-  --treasury CB5VCUE3K6YBT4Z2GJOCV53YKZMBVLNK3USK4LUXO2XOVZHNK2NCY7VU
+  --omnibus CAF7BSJAUIPNUCLQ5ZHSVC5M44REGDWZYZO6LYBWQ2HCCJBVTY4RYMC3 \
+  --treasury CCF7XD55D4SI6GYSIJ2DBQMZ3TNZ3LHYG4F6GELXQO6A66OFGNURRC5N
 
-# 4. Run the 4 Vitest frontend tests and start the operator console locally
+# 4. Run the 5 Vitest frontend tests and start the operator console locally
 npm --prefix web ci
 npm --prefix web test
 npm --prefix web run dev
@@ -125,8 +129,11 @@ npm --prefix web run dev
 To deploy a fresh independent copy of both contracts and replay all 7 proof transactions on Stellar Testnet:
 
 ```bash
+stellar contract build
 node scripts/prove_testnet.mjs
 ```
+
+This sends real Testnet transactions. It generates fresh account and treasury signing keys and writes them to a timestamped `~/.config/clearmux/testnet-keys-*.json` file with mode `0600`; keep that file private and do not commit it. The script updates both proof JSON files and the generated deployment section in this README.
 
 ## License
 

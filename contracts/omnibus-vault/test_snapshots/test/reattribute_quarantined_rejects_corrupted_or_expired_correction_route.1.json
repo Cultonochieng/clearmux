@@ -467,6 +467,33 @@
               "key": {
                 "vec": [
                   {
+                    "symbol": "TokenAllowed"
+                  },
+                  {
+                    "address": "CACMVW2KK4H5FZDFF2AUCAKQTEJMZZWJUIZF23XMRVYQBSXYLHZ6BKWN"
+                  }
+                ]
+              },
+              "durability": "persistent",
+              "val": {
+                "bool": true
+              }
+            }
+          },
+          "ext": "v0"
+        },
+        "live_until": 618400
+      },
+      {
+        "entry": {
+          "last_modified_ledger_seq": 0,
+          "data": {
+            "contract_data": {
+              "ext": "v0",
+              "contract": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOLZM",
+              "key": {
+                "vec": [
+                  {
                     "symbol": "Totals"
                   },
                   {
@@ -539,7 +566,7 @@
                               "symbol": "min_ttl"
                             },
                             "val": {
-                              "u32": 17280
+                              "u32": 501120
                             }
                           },
                           {

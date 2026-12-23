@@ -5,6 +5,7 @@ import { WAddressCodecTab } from './components/WAddressCodecTab';
 import { OmnibusDeskTab } from './components/OmnibusDeskTab';
 import { TreasurySignerTab } from './components/TreasurySignerTab';
 import { TtlShieldTab } from './components/TtlShieldTab';
+import { createVisitorTreasurySandbox } from './lib/sandbox';
 import {
   fetchLiveClearingState,
   fetchLiveTtlEntries,
@@ -16,6 +17,7 @@ import type {
   LiveQuarantineTicket,
   LiveTtlEntry,
   TestnetProofBundle,
+  VisitorTreasurySandbox,
 } from './types';
 
 type TabKey = 'codec' | 'omnibus' | 'treasury' | 'ttl';
@@ -172,8 +174,9 @@ export function App() {
         {activeTab === 'treasury' && (
           <TreasurySignerTab
             proof={proof}
-            onSimulateSweep={(amountUnits, includePq, useBadRecipient) =>
-              simulateDualCurveSweep(proof, amountUnits, includePq, useBadRecipient)
+            onCreateSandbox={(onProgress) => createVisitorTreasurySandbox(proof, onProgress)}
+            onSimulateSweep={(sandbox: VisitorTreasurySandbox, amountUnits, includePq, useBadRecipient) =>
+              simulateDualCurveSweep(proof, sandbox, amountUnits, includePq, useBadRecipient)
             }
           />
         )}

@@ -8,7 +8,7 @@ import {
   packMuxRouteId,
 } from './muxId';
 import {
-  deriveDualSignerFromSeeds,
+  generateDualSigner,
   ML_DSA_65_PK_BYTES,
   ML_DSA_65_SIG_BYTES,
   signTreasuryPayload,
@@ -53,9 +53,7 @@ describe('ClearMux CAP-0084 W-address and CRC8 codec', () => {
   });
 
   it('signs WebAuthn P-256 and FIPS-204 ML-DSA-65 payloads with exact key and signature lengths', () => {
-    const p256Seed = '11'.repeat(32);
-    const pqSeed = '22'.repeat(32);
-    const keys = deriveDualSignerFromSeeds(p256Seed, pqSeed);
+    const keys = generateDualSigner();
     expect(keys.p256PublicKey.length).toBe(65);
     expect(keys.p256PublicKey[0]).toBe(0x04);
     expect(keys.pqPublicKey.length).toBe(ML_DSA_65_PK_BYTES);

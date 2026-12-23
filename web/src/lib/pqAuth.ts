@@ -41,11 +41,26 @@ export function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
-export function deriveDualSignerFromSeeds(p256SeedHex: string, pqSeedHex: string): DualSignerMaterial {
-  const p256SecretKey = hexToBytes(p256SeedHex);
-  const p256PublicKey = p256.getPublicKey(p256SecretKey, false); // 65 bytes uncompressed
-  const pqSeed = hexToBytes(pqSeedHex);
+export function generateDualSigner(): DualSignerMaterial {
+  let p256SecretKey: Uint8Array | undefined;
+  let p256PublicKey: Uint8Array | undefined;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = globalThis.crypto.getRandomValues(new Uint8Array(32));
+    try {
+      p256PublicKey = p256.getPublicKey(candidate, false);
+      p256SecretKey = candidate;
+      break;
+    } catch {
+      // Retry the negligible chance that random bytes are not a valid scalar.
+    }
+  }
+  if (!p256SecretKey || !p256PublicKey) {
+    throw new Error('Unable to generate a P-256 signing key');
+  }
+
+  const pqSeed = globalThis.crypto.getRandomValues(new Uint8Array(32));
   const pqKeys = ml_dsa65.keygen(pqSeed);
+  pqSeed.fill(0);
 
   return {
     p256SecretKey,

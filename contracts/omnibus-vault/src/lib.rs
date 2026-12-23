@@ -6,8 +6,8 @@ use soroban_sdk::{
     MuxedAddress, Symbol,
 };
 
-const MIN_PERSISTENT_TTL: u32 = 17_280; // ~24h at 5s/ledger
 const BUMP_PERSISTENT_TTL: u32 = 518_400; // ~30d at 5s/ledger
+const MIN_PERSISTENT_TTL: u32 = BUMP_PERSISTENT_TTL - 17_280; // renew within ~24h of expiry
 const NONCE_TEMPORARY_TTL: u32 = 17_280; // ephemeral replay window
 
 #[contracterror]
@@ -29,6 +29,7 @@ pub enum VaultError {
     InvalidCorrectionRoute = 13,
     NoUnaccountedSurplus = 14,
     ArithmeticOverflow = 15,
+    TokenNotAllowed = 16,
 }
 
 #[contracttype]
@@ -110,6 +111,7 @@ pub enum DataKey {
     Totals(Address),
     NextTicketId,
     Nonce(Address, u64),
+    TokenAllowed(Address),
 }
 
 #[contractevent]
@@ -166,7 +168,7 @@ pub struct ClearMuxOmnibus;
 
 #[contractimpl]
 impl ClearMuxOmnibus {
-    pub fn __constructor(env: Env, treasury: Address, operator: Address) {
+    pub fn __constructor(env: Env, treasury: Address, operator: Address, token: Address) {
         let cfg = VaultConfig {
             treasury,
             operator,
@@ -176,6 +178,9 @@ impl ClearMuxOmnibus {
         };
         env.storage().instance().set(&DataKey::Config, &cfg);
         env.storage().persistent().set(&DataKey::NextTicketId, &1u64);
+        let token_key = DataKey::TokenAllowed(token);
+        env.storage().persistent().set(&token_key, &true);
+        extend_persistent(&env, &token_key, &cfg);
         extend_instance(&env, &cfg);
         extend_persistent(&env, &DataKey::NextTicketId, &cfg);
     }
@@ -238,6 +243,27 @@ impl ClearMuxOmnibus {
         Ok(())
     }
 
+    pub fn set_token_allowed(
+        env: Env,
+        token: Address,
+        allowed: bool,
+    ) -> Result<(), VaultError> {
+        let cfg = load_config(&env)?;
+        cfg.treasury.require_auth();
+        let key = DataKey::TokenAllowed(token);
+        env.storage().persistent().set(&key, &allowed);
+        extend_persistent(&env, &key, &cfg);
+        extend_instance(&env, &cfg);
+        Ok(())
+    }
+
+    pub fn is_token_allowed(env: Env, token: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TokenAllowed(token))
+            .unwrap_or(false)
+    }
+
     /// Atomic CAP-0084 W-address settlement entrypoint.
     /// Pulls SAC tokens using the MuxedAddress so canonical transfer events carry `to_muxed_id`,
     /// verifies the packed CRC8 routing ID, and either credits the sub-ledger or creates a
@@ -257,6 +283,7 @@ impl ClearMuxOmnibus {
         if amount <= 0 {
             return Err(VaultError::InvalidAmount);
         }
+        require_token_allowed(&env, &token, &cfg)?;
         if destination.address() != env.current_contract_address() {
             return Err(VaultError::WrongDestinationContract);
         }
@@ -397,9 +424,14 @@ impl ClearMuxOmnibus {
         token: Address,
         depositor: Address,
         raw_muxed_id: Option<u64>,
+        amount: i128,
     ) -> Result<SettlementOutcome, VaultError> {
         let cfg = load_config(&env)?;
         cfg.operator.require_auth();
+        require_token_allowed(&env, &token, &cfg)?;
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
 
         let token_client = token::TokenClient::new(&env, &token);
         let sac_balance = token_client.balance(&env.current_contract_address());
@@ -411,12 +443,12 @@ impl ClearMuxOmnibus {
         let delta = sac_balance
             .checked_sub(accounted)
             .ok_or(VaultError::ArithmeticOverflow)?;
-        if delta <= 0 {
+        if delta <= 0 || amount > delta {
             return Err(VaultError::NoUnaccountedSurplus);
         }
 
         extend_instance(&env, &cfg);
-        book_deposit(&env, &cfg, depositor, token, raw_muxed_id, delta)
+        book_deposit(&env, &cfg, depositor, token, raw_muxed_id, amount)
     }
 
     /// Treasury-authorized payout sweep from a cleared sub-ledger bucket.
@@ -495,6 +527,10 @@ impl ClearMuxOmnibus {
         if env.storage().persistent().has(&bal_key) {
             extend_persistent(&env, &bal_key, &cfg);
         }
+        let token_key = DataKey::TokenAllowed(token.clone());
+        if env.storage().persistent().get(&token_key).unwrap_or(false) {
+            extend_persistent(&env, &token_key, &cfg);
+        }
         let totals_key = DataKey::Totals(token);
         if env.storage().persistent().has(&totals_key) {
             extend_persistent(&env, &totals_key, &cfg);
@@ -550,6 +586,19 @@ fn load_config(env: &Env) -> Result<VaultConfig, VaultError> {
         .instance()
         .get(&DataKey::Config)
         .ok_or(VaultError::NotInitialized)
+}
+
+fn require_token_allowed(
+    env: &Env,
+    token: &Address,
+    cfg: &VaultConfig,
+) -> Result<(), VaultError> {
+    let key = DataKey::TokenAllowed(token.clone());
+    if !env.storage().persistent().get(&key).unwrap_or(false) {
+        return Err(VaultError::TokenNotAllowed);
+    }
+    extend_persistent(env, &key, cfg);
+    Ok(())
 }
 
 fn load_totals(env: &Env, token: &Address) -> TokenTotals {
@@ -694,7 +743,9 @@ fn book_deposit(
 mod test {
     use super::*;
     use clearmux_mux_id::{CORRIDOR_EUR_SEPA, CORRIDOR_KES_MPESA};
-    use soroban_sdk::testutils::{Address as _, Ledger, MockAuth, MockAuthInvoke, MuxedAddress as _};
+    use soroban_sdk::testutils::{
+        storage::Persistent as _, Address as _, Ledger, MockAuth, MockAuthInvoke, MuxedAddress as _,
+    };
     use soroban_sdk::IntoVal;
 
     fn setup() -> (
@@ -725,7 +776,7 @@ mod test {
         let sac_admin = token::StellarAssetClient::new(&env, &token_id);
         let token_client = token::TokenClient::new(&env, &token_id);
 
-        let vault_id = env.register(ClearMuxOmnibus, (&treasury, &operator));
+        let vault_id = env.register(ClearMuxOmnibus, (&treasury, &operator, &token_id));
         let client = ClearMuxOmnibusClient::new(&env, &vault_id);
 
         sac_admin.mint(&payer, &10_000_0000000);
@@ -771,6 +822,39 @@ mod test {
         // Duplicate client nonce must fail atomically.
         let dup = client.try_settle_muxed(&payer, &token_client.address, &dest, &10_0000000, &1);
         assert_eq!(dup, Err(Ok(VaultError::DuplicateNonce)));
+    }
+
+    #[test]
+    fn settle_rejects_a_token_outside_the_vault_allowlist() {
+        let (env, client, vault_id, _treasury, payer, _payout, _admin, _token_client) = setup();
+        let other_token = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let other_token_admin = token::StellarAssetClient::new(&env, &other_token.address());
+        other_token_admin.mint(&payer, &10_000_0000000);
+        let route = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let destination = MuxedAddress::new(vault_id, route);
+
+        assert_eq!(
+            client.try_settle_muxed(
+                &payer,
+                &other_token.address(),
+                &destination,
+                &100_0000000,
+                &2,
+            ),
+            Err(Ok(VaultError::TokenNotAllowed))
+        );
+        assert!(!client.is_token_allowed(&other_token.address()));
+        client.set_token_allowed(&other_token.address(), &true);
+        assert!(client.is_token_allowed(&other_token.address()));
+        assert!(client
+            .try_settle_muxed(
+                &payer,
+                &other_token.address(),
+                &destination,
+                &100_0000000,
+                &3,
+            )
+            .is_ok());
     }
 
     #[test]
@@ -859,6 +943,7 @@ mod test {
             &token_client.address,
             &payer,
             &Some(valid_id),
+            &330_0000000,
         );
         assert_eq!(
             reconciled,
@@ -869,6 +954,58 @@ mod test {
         assert!(after.invariant_ok);
         assert_eq!(after.unattributed_delta, 0);
         assert_eq!(after.sub_ledgers, 330_0000000);
+    }
+
+    #[test]
+    fn direct_push_reconciliation_books_only_the_selected_surplus_amount() {
+        let (env, client, vault_id, _treasury, payer, _payout, admin, token_client) = setup();
+        let second_payer = Address::generate(&env);
+        let second_dest = Address::generate(&env);
+        admin.mint(&second_payer, &10_000_0000000);
+        client.register_sub_account(
+            &102,
+            &second_dest,
+            &(CORRIDOR_KES_MPESA as u32),
+            &Symbol::new(&env, "KE_MPESA_2"),
+        );
+
+        let first_route = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        let second_route = MuxRouteId::pack(102, CORRIDOR_KES_MPESA, 0).unwrap();
+        token_client.transfer(
+            &payer,
+            &MuxedAddress::new(vault_id.clone(), first_route),
+            &100_0000000,
+        );
+        token_client.transfer(
+            &second_payer,
+            &MuxedAddress::new(vault_id, second_route),
+            &200_0000000,
+        );
+
+        let first = client.reconcile_direct_push(
+            &token_client.address,
+            &payer,
+            &Some(first_route),
+            &100_0000000,
+        );
+        assert_eq!(
+            first,
+            SettlementOutcome::Cleared(101, CORRIDOR_KES_MPESA as u32, 100_0000000)
+        );
+        let second = client.reconcile_direct_push(
+            &token_client.address,
+            &second_payer,
+            &Some(second_route),
+            &200_0000000,
+        );
+        assert_eq!(
+            second,
+            SettlementOutcome::Cleared(102, CORRIDOR_KES_MPESA as u32, 200_0000000)
+        );
+        let snapshot = client.get_accounting_snapshot(&token_client.address);
+        assert!(snapshot.invariant_ok);
+        assert_eq!(snapshot.sub_ledgers, 300_0000000);
+        assert_eq!(snapshot.unattributed_delta, 0);
     }
 
     #[test]
@@ -1071,15 +1208,19 @@ mod test {
         let (_env, client, vault_id, _treasury, payer, _payout, _admin, token_client) = setup();
 
         assert_eq!(
-            client.try_reconcile_direct_push(&token_client.address, &payer, &None),
+            client.try_reconcile_direct_push(&token_client.address, &payer, &None, &1),
             Err(Ok(VaultError::NoUnaccountedSurplus))
         );
 
         let bare = MuxedAddress::from(vault_id);
         token_client.transfer(&payer, &bare, &90_0000000);
         assert!(!client.get_accounting_snapshot(&token_client.address).invariant_ok);
+        assert_eq!(
+            client.try_reconcile_direct_push(&token_client.address, &payer, &None, &100_0000000),
+            Err(Ok(VaultError::NoUnaccountedSurplus))
+        );
 
-        let outcome = client.reconcile_direct_push(&token_client.address, &payer, &None);
+        let outcome = client.reconcile_direct_push(&token_client.address, &payer, &None, &90_0000000);
         assert_eq!(
             outcome,
             SettlementOutcome::Quarantined(1, QuarantineReason::MissingMuxedId)
@@ -1123,5 +1264,53 @@ mod test {
         assert_eq!(rec.sub_account_id, 101);
         assert_eq!(rec.corridor, CORRIDOR_KES_MPESA as u32);
         assert!(rec.active);
+    }
+
+    #[test]
+    fn persistent_entries_renew_within_one_day_of_expiry() {
+        let (env, client, vault_id, _treasury, payer, _payout, _admin, token_client) = setup();
+        env.ledger().with_mut(|li| {
+            li.sequence_number += BUMP_PERSISTENT_TTL - 18_400;
+        });
+        let key = DataKey::SubAccount(101);
+        let before = env.as_contract(&vault_id, || env.storage().persistent().get_ttl(&key));
+        assert!(before > 17_280);
+        assert!(before < MIN_PERSISTENT_TTL);
+
+        client.set_sub_account_active(&101, &false);
+
+        let after = env.as_contract(&vault_id, || env.storage().persistent().get_ttl(&key));
+        assert!(after >= BUMP_PERSISTENT_TTL - 1);
+
+        let token_key = DataKey::TokenAllowed(token_client.address.clone());
+        let token_before = env.as_contract(&vault_id, || {
+            env.storage().persistent().get_ttl(&token_key)
+        });
+        assert!(token_before > 17_280);
+        assert!(token_before < MIN_PERSISTENT_TTL);
+
+        client.set_sub_account_active(&101, &true);
+        let route = MuxRouteId::pack(101, CORRIDOR_KES_MPESA, 0).unwrap();
+        client.settle_muxed(
+            &payer,
+            &token_client.address,
+            &MuxedAddress::new(vault_id.clone(), route),
+            &1,
+            &77,
+        );
+
+        let token_after = env.as_contract(&vault_id, || {
+            env.storage().persistent().get_ttl(&token_key)
+        });
+        assert!(token_after >= BUMP_PERSISTENT_TTL - 1);
+
+        env.ledger().with_mut(|li| {
+            li.sequence_number += BUMP_PERSISTENT_TTL - 18_400;
+        });
+        client.bump_vault_ttl(&101, &token_client.address);
+        let after_manual_bump = env.as_contract(&vault_id, || {
+            env.storage().persistent().get_ttl(&token_key)
+        });
+        assert!(after_manual_bump >= BUMP_PERSISTENT_TTL - 1);
     }
 }
